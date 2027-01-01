@@ -22,19 +22,22 @@ jobs:
         run: |
           VNAME=$(grep 'versionName' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           [ -z "$VNAME" ] && VNAME="3.0.0"
-          echo "vname=$VNAME" >> $GITHUB_OUTPUT
+          echo "vname=$VNAME" >> "$GITHUB_OUTPUT"
 
       - name: Notify Telegram - Build Started
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          APP_VER: ${{ steps.ver.outputs.vname }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
             COMMIT_MSG=$(git log -1 --pretty=%s)
-            MSG="🚀 HYM AI Build #${{ github.run_number }} Started%0A📦 Version: v${{ steps.ver.outputs.vname }}%0A📝 Update: ${COMMIT_MSG}%0A⏳ Compiling & signing APK..."
+            MSG=$(printf '🚀 HYM AI Build #%s Started\n📦 Version: v%s\n📝 Update: %s\n⏳ Compiling & signing APK...' "$RUN_NUM" "$APP_VER" "$COMMIT_MSG")
             curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              -d "chat_id=${TG_CHAT_ID}" \
-              -d "text=${MSG}" > /dev/null
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "text=${MSG}"
+            echo ""
           fi
 
       - name: Decode Fixed Signing Key
@@ -74,8 +77,10 @@ jobs:
       - name: Publish GitHub Release (For In-App OTA Updater)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VER: ${{ steps.ver.outputs.vname }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
-          TAG="v${{ steps.ver.outputs.vname }}-b${{ github.run_number }}"
+          TAG="v${APP_VER}-b${RUN_NUM}"
           CHANGES=$(git log -3 --pretty=format:"• %s")
           gh release create "$TAG" HYM-AI.apk \
             --title "HYM AI $TAG" \
@@ -86,20 +91,22 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          APP_VER: ${{ steps.ver.outputs.vname }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
             APK_SIZE=$(du -h HYM-AI.apk | cut -f1)
-            CHANGES=$(git log -3 --pretty=format:"• %s" | head -c 450)
-            CAPTION="✅ HYM AI v${{ steps.ver.outputs.vname }} (Build #${{ github.run_number }}) Ready!
-📦 Size: ${APK_SIZE}
-📝 Update Log:
-${CHANGES}
-
-Tap APK below to Update."
-            curl -s -F "chat_id=$TG_CHAT_ID" \
-                 -F "document=@HYM-AI.apk" \
-                 -F "caption=$CAPTION" \
-                 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" > /dev/null
+            CHANGES=$(git log -3 --pretty=format:"• %s" | head -c 500)
+            MSG=$(printf '✅ HYM AI v%s (Build #%s) Ready!\n📦 Size: %s\n📝 Update Log:\n%s\n\n⬇️ Tap APK below to Update.' "$APP_VER" "$RUN_NUM" "$APK_SIZE" "$CHANGES")
+            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "text=${MSG}"
+            echo ""
+            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "document=@HYM-AI.apk" \
+              -F "caption=HYM AI v${APP_VER} (Build #${RUN_NUM}) • ${APK_SIZE}"
+            echo ""
           fi
 
       - name: Notify Telegram - Build Failed + Error Log
@@ -107,22 +114,22 @@ Tap APK below to Update."
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
             ERR_SNIP=$(grep -i -E "e: |error:|failure|exception|failed|unresolved" build.log 2>/dev/null | tail -n 18 | head -c 1400)
             [ -z "$ERR_SNIP" ] && ERR_SNIP="Build failed before Gradle log. Check GitHub Actions."
-            MSG="❌ HYM AI Build #${{ github.run_number }} FAILED!
-
-Error Log:
-${ERR_SNIP}"
+            MSG=$(printf '❌ HYM AI Build #%s FAILED!\n\nError Log:\n%s' "$RUN_NUM" "$ERR_SNIP")
             curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              --data-urlencode "chat_id=${TG_CHAT_ID}" \
-              --data-urlencode "text=${MSG}" > /dev/null
+              -F "chat_id=${TG_CHAT_ID}" \
+              -F "text=${MSG}"
+            echo ""
             if [ -f build.log ]; then
-              curl -s -F "chat_id=$TG_CHAT_ID" \
-                   -F "document=@build.log" \
-                   -F "caption=Full build.log (#${{ github.run_number }})" \
-                   "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" > /dev/null
+              curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+                -F "chat_id=${TG_CHAT_ID}" \
+                -F "document=@build.log" \
+                -F "caption=Full build.log (#${RUN_NUM})"
+              echo ""
             fi
           fi
 
