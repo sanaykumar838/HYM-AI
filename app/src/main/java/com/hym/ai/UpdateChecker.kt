@@ -84,13 +84,11 @@ object UpdateChecker {
                 pInfo.versionCode
             }
 
-            // Tag format: v2.2.0-b12
             val remoteVer = remoteTag.removePrefix("v").substringBefore("-b").trim()
             val remoteBuild = remoteTag.substringAfter("-b", "").toIntOrNull() ?: 0
 
             val cmp = compareSemver(remoteVer, currentVer)
             if (cmp != 0) return cmp > 0
-            // Same semantic version: check if remote build number is ahead of stored last-installed build
             val prefs = ctx.getSharedPreferences("hym_ota_prefs", Context.MODE_PRIVATE)
             val lastSeenBuild = prefs.getInt("installed_build_$currentVer", 0)
             remoteBuild > maxOf(lastSeenBuild, curCode)

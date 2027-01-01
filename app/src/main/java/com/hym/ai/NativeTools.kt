@@ -170,11 +170,20 @@ object NativeTools {
     }
 
     fun findBestContact(ctx: Context, primary: String, alt: String = ""): ContactMatch? {
+        // Check saved Nickname Memory first (e.g. "Boss" -> "017xxxxxxxx" or "Rahim")
+        val aliasVal = MemoryStore.resolveAlias(ctx, primary) ?: MemoryStore.resolveAlias(ctx, alt)
+        if (!aliasVal.isNullOrBlank()) {
+            val digitsOnly = aliasVal.replace(Regex("[^0-9+]"), "")
+            if (digitsOnly.length >= 10) {
+                return ContactMatch(primary.ifBlank { alt }, digitsOnly)
+            }
+        }
+
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             return null
         }
         val honorifics = setOf("vai", "bhai", "bhaiye", "bro", "sir", "apu", "ke", "ভাই", "আপু", "কে")
-        val queries = listOf(primary, alt)
+        val queries = listOfNotNull(primary, alt, aliasVal)
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
             .distinct()

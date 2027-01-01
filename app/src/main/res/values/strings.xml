@@ -2,5 +2,6 @@
 <resources>
     <string name="app_name">HYM AI</string>
     <string name="service_name">HYM AI Engine</string>
-    <string name="accessibility_desc">Allows HYM AI to read on-screen controls, type text directly, and perform taps or swipes for your automated tasks.</string>
+    <string name="tile_label">HYM Glass</string>
+    <string name="accessibility_desc">Allows HYM AI to read on-screen controls, understand screen context, and perform safe automated actions with your permission.</string>
 </resources>

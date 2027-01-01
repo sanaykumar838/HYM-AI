@@ -2,9 +2,17 @@
 <resources>
     <style name="Theme.HymAI" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="android:windowBackground">@color/bg_dark</item>
-        <item name="android:statusBarColor">@color/bg_dark</item>
-        <item name="android:navigationBarColor">@color/bg_dark</item>
+        <item name="android:statusBarColor">#060B17</item>
+        <item name="android:navigationBarColor">#070D1D</item>
         <item name="colorPrimary">@color/neon_cyan</item>
         <item name="colorSecondary">@color/neon_green</item>
+    </style>
+
+    <style name="Theme.HymAI.Transparent" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
     </style>
 </resources>

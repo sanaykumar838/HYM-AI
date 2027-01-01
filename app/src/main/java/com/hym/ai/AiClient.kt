@@ -106,7 +106,6 @@ object AiClient {
         }
         val result = if (discovered.isNotEmpty()) discovered.take(5) else FALLBACK_GROQ
         cachedGroqModels = result
-        ConfigStore.log("Groq Live: ${result.take(3).joinToString(", ")}")
         return result
     }
 
@@ -156,7 +155,6 @@ object AiClient {
         }
         val result = if (discovered.isNotEmpty()) discovered.take(5) else FALLBACK_GEMINI
         cachedGeminiModels = result
-        ConfigStore.log("Gemini Live: ${result.take(3).joinToString(", ")}")
         return result
     }
 
@@ -213,38 +211,58 @@ object AiClient {
         cachedOrVisionModels = (visList.take(4) + "openrouter/free").distinct().ifEmpty { FALLBACK_OR_VISION }
     }
 
-    fun routeGoal(ctx: Context, goal: String, onStatus: (String) -> Unit): AiReply {
+    /**
+     * 1-Call Smart Conversational Planner:
+     * Handles normal chat, Live Screen Q&A, Memory saving, and structured Android task planning in ONE API call!
+     */
+    fun chatAndPlan(
+        ctx: Context,
+        userText: String,
+        recentChat: String,
+        savedMemory: String,
+        screenContext: String,
+        onStatus: (String) -> Unit
+    ): AiReply {
+        val screenBlock = if (screenContext.isNotBlank()) "\nCURRENT/LAST SCREEN:\n$screenContext" else ""
         val prompt = """
-Parse this Android command (Bangla/Banglish/English) into ONE JSON pipeline. Return ONLY valid JSON.
-Command: $goal
+You are HYM AI, a smart, friendly personal Android agent speaking Bangla/Banglish/English matching the user. Address user informally as 'তুমি' in Bangla.
+Return ONLY valid JSON.
 
-Choose the best pipeline:
-1. YouTube video search + send to someone on WhatsApp:
-{"pipeline":"yt_to_whatsapp","query":"MrBeast","index":3,"contact":"Suman","contact_alt":"সুমন","message":""}
-2. Search & play a specific YouTube video:
-{"pipeline":"yt_play","query":"Lalan song","index":1}
-3. Send a WhatsApp text message to a person:
-{"pipeline":"whatsapp_msg","contact":"Suman","contact_alt":"সুমন","message":"kemon acho"}
-4. Search a topic inside Facebook, FB Lite, Instagram, YouTube, Play Store, or Google:
-{"pipeline":"app_search","app":"facebook","query":"topic"}
-5. Just open an app:
-{"pipeline":"open_app","app":"whatsapp"}
-6. Play Store app search:
-{"pipeline":"playstore_search","query":"CapCut"}
-7. Google web search:
-{"pipeline":"web_search","query":"weather"}
-8. Call / dial someone:
-{"pipeline":"dial","contact":"Suman","contact_alt":"সুমন","phone":""}
-9. Set alarm:
-{"pipeline":"alarm","hour":7,"minute":30,"label":"Study"}
-10. Any other complex UI task (posting, commenting, liking, settings toggle, multi-step inside app):
-{"pipeline":"ui_agent","clean_goal":"clear English goal"}
+USER MEMORY (nicknames/facts): $savedMemory
+RECENT CHAT:
+$recentChat$screenBlock
 
-Notes:
-- Always provide BOTH "contact" and "contact_alt" (if user wrote Bangla name like "সুমন", put "Suman" in contact_alt; if English "Suman", put "সুমন" in contact_alt).
-- "index" is 1-based video number (e.g. "3 number video" -> 3, default 1).
+USER MESSAGE: $userText
+
+Choose ONE mode:
+1. "chat" -> normal conversation, answering questions, or explaining/writing replies based on CURRENT/LAST SCREEN.
+{"mode":"chat","reply":"concise helpful reply"}
+
+2. "memory_save" -> user explicitly asks to remember a nickname, phone number, or personal fact (e.g. "মনে রেখো বস = 017...").
+{"mode":"memory_save","memory_key":"Boss","memory_value":"017...","reply":"মনে রাখলাম! এখন থেকে বস বললেই এটা ব্যবহার করবো।"}
+
+3. "plan" -> user wants an action performed on the Android phone (or is modifying a previous unexecuted plan in RECENT CHAT).
+{"mode":"plan","reply":"short friendly confirmation","plan_summary":"1. ...\n2. ...","sensitive":true,"pipeline":"...","query":"","index":1,"contact":"","contact_alt":"","message":"","app":"","hour":7,"minute":0,"label":"","phone":"","clean_goal":""}
+
+Supported pipelines for mode="plan":
+- "yt_to_whatsapp": YouTube search + send link via WhatsApp (query, index, contact, contact_alt, message) [sensitive=true]
+- "yt_play": Search & play YouTube video (query, index) [sensitive=false]
+- "whatsapp_msg": Send WhatsApp message (contact, contact_alt, message) [sensitive=true]
+- "app_search": Search inside Facebook, FB Lite, Instagram, YouTube, Play Store, Google (app, query) [sensitive=false]
+- "open_app": Open any app (app) [sensitive=false]
+- "playstore_search": Play Store search (query) [sensitive=false]
+- "web_search": Google web search (query) [sensitive=false]
+- "dial": Call someone (contact, contact_alt, phone) [sensitive=true]
+- "alarm": Set alarm (hour, minute, label) [sensitive=false]
+- "ui_agent": Any multi-step app task (Telegram, Instagram comment/like/post, settings, etc.) (clean_goal) [sensitive=true if sending/posting/deleting/paying else false]
+
+Rules:
+- Always set BOTH "contact" and "contact_alt" (English + Bangla spelling) for contacts.
+- If user refines the previous plan (e.g. "না ৪ নং ভিডিওটা দাও"), merge with RECENT CHAT into a complete updated plan!
+- Keep "reply" and "plan_summary" short, crisp, and natural.
         """.trimIndent()
-        return callTextPool(ctx, prompt, maxTokens = 260, requireKey = "pipeline", onStatus = onStatus)
+
+        return callTextPool(ctx, prompt, maxTokens = 420, requireKey = "mode", onStatus = onStatus)
     }
 
     fun decideUiStep(
@@ -260,7 +278,7 @@ Notes:
     ): AiReply {
         val uiBlock = uiLines.joinToString("\n")
         val fb = if (lastFeedback.isNotBlank()) "\nLAST: $lastFeedback" else ""
-        val vis = if (allowVision) "Use need_vision ONLY if target icon is missing." else "No need_vision."
+        val vis = if (allowVision) "Use need_vision ONLY if target icon is missing or unlabeled." else "No need_vision."
 
         val prompt = """
 Android UI Agent. Pick 1 next action. Return ONLY JSON.
@@ -286,19 +304,27 @@ Actions:
         return callTextPool(ctx, prompt, maxTokens = 260, requireKey = "action", onStatus = onStatus)
     }
 
-    fun decideVisionAction(
+    fun decideSomVisionAction(
         ctx: Context,
         goal: String,
         memory: String,
         history: List<String>,
-        jpegB64: String,
+        somFrame: SomFrame,
         onStatus: (String) -> Unit
     ): AiReply? {
         val prompt = """
-Android Vision Agent. Pick 1 next action from screenshot. Return ONLY JSON (x,y 0-1000):
-GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")}
+Android Set-of-Mark Vision Agent. Look at the numbered cyan/green badges [1], [2], ... drawn on the screenshot.
+Pick 1 next action. Return ONLY JSON.
+GOAL: $goal
+MEMO: $memory
+RECENT: ${history.takeLast(4).joinToString(" -> ").ifBlank { "none" }}
+MARKS: ${somFrame.markLegend.take(500)}
+
+Prefer "tap_mark" with exact badge number! Fallback to "tap" (x,y 0-1000) only if target has no badge.
+Actions:
+{"memory":"...","action":"tap_mark","mark":7,"reason":"tap search icon"}
 {"memory":"...","action":"tap","x":500,"y":500,"reason":"..."}
-{"memory":"...","action":"type","text":"...","submit":false,"reason":"..."}
+{"memory":"...","action":"type","text":"...","submit":true,"reason":"..."}
 {"memory":"...","action":"scroll_down","reason":"..."}
 {"memory":"...","action":"back","reason":"..."}
 {"memory":"done","action":"done","reason":"..."}
@@ -316,9 +342,9 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
                     val mTag = "gem:$ki:$model"
                     if (deadModels.contains("gem:$model") || isOnCooldown(mTag)) continue
                     try {
-                        onStatus("Vision: Gem#${ki + 1}...")
-                        val obj = callGemini(key, model, prompt, jpegB64, "action")
-                        return AiReply(obj, "GemVis#${ki + 1}:$model")
+                        onStatus("SoM Vision: Gem#${ki + 1}...")
+                        val obj = callGemini(key, model, prompt, somFrame.jpegB64, "action")
+                        return AiReply(obj, "SoM-Gem#${ki + 1}:$model")
                     } catch (e: Exception) {
                         handleFailure("gem", ki, model, e.message.orEmpty())
                     }
@@ -339,13 +365,13 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
                     val mTag = "orv:$ki:$model"
                     if (deadModels.contains("orv:$model") || isOnCooldown(mTag)) continue
                     try {
-                        onStatus("Vision: OR#${ki + 1}...")
+                        onStatus("SoM Vision: OR#${ki + 1}...")
                         val contentArr = JSONArray().apply {
                             put(JSONObject().put("type", "text").put("text", prompt))
                             put(
                                 JSONObject().put("type", "image_url").put(
                                     "image_url",
-                                    JSONObject().put("url", "data:image/jpeg;base64,$jpegB64")
+                                    JSONObject().put("url", "data:image/jpeg;base64,${somFrame.jpegB64}")
                                 )
                             )
                         }
@@ -359,7 +385,7 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
                             requireKey = "action",
                             isOpenRouter = true
                         )
-                        return AiReply(obj, "ORVis#${ki + 1}:${model.substringAfterLast('/')}")
+                        return AiReply(obj, "SoM-OR#${ki + 1}:${model.substringAfterLast('/')}")
                     } catch (e: Exception) {
                         handleFailure("orv", ki, model, e.message.orEmpty())
                     }
@@ -487,18 +513,10 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
     private fun handleFailure(prov: String, keyIdx: Int, model: String, msg: String) {
         val mTag = "$prov:$keyIdx:$model"
         when {
-            msg.contains("HTTP 404") -> {
-                deadModels.add("$prov:$model")
-            }
-            msg.contains("HTTP 401") || msg.contains("HTTP 403") -> {
-                setCooldown("${prov}_key:$keyIdx", 600L)
-            }
-            msg.contains("HTTP 429") || msg.contains("HTTP 503") || msg.contains("HTTP 500") -> {
-                setCooldown(mTag, 65L)
-            }
-            msg.contains("HTTP 400") -> {
-                setCooldown(mTag, 180L)
-            }
+            msg.contains("HTTP 404") -> deadModels.add("$prov:$model")
+            msg.contains("HTTP 401") || msg.contains("HTTP 403") -> setCooldown("${prov}_key:$keyIdx", 600L)
+            msg.contains("HTTP 429") || msg.contains("HTTP 503") || msg.contains("HTTP 500") -> setCooldown(mTag, 65L)
+            msg.contains("HTTP 400") -> setCooldown(mTag, 180L)
         }
         ConfigStore.log("Skip $prov#${keyIdx + 1}($model): $msg")
     }
@@ -514,7 +532,7 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
     ): JSONObject {
         val bodyJson = JSONObject()
             .put("model", model)
-            .put("temperature", 0.1)
+            .put("temperature", 0.15)
             .put("max_tokens", maxTokens)
             .put("messages", messages)
 
@@ -531,9 +549,7 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
 
         client.newCall(rb.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw RuntimeException("HTTP ${resp.code}")
-            }
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
             val root = JSONObject(raw)
             if (root.has("error")) {
                 throw RuntimeException(root.optJSONObject("error")?.optString("message") ?: "API error")
@@ -585,8 +601,8 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
         }
 
         val genCfg = JSONObject()
-            .put("temperature", 0.1)
-            .put("maxOutputTokens", 320)
+            .put("temperature", 0.15)
+            .put("maxOutputTokens", 480)
 
         if (model.startsWith("gemini-")) {
             genCfg.put("responseMimeType", "application/json")
@@ -608,9 +624,7 @@ GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")
 
         client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw RuntimeException("HTTP ${resp.code}")
-            }
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
             val root = JSONObject(raw)
             val txt = root.getJSONArray("candidates")
                 .getJSONObject(0)

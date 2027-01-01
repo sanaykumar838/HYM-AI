@@ -80,9 +80,7 @@ object FastPipelines {
         val contactAlt = route.optString("contact_alt").trim()
         val extraText = route.optString("message").trim()
 
-        if (query.isEmpty() || contact.isEmpty()) {
-            return PipelineResult(false, false, "")
-        }
+        if (query.isEmpty() || contact.isEmpty()) return PipelineResult(false, false, "")
 
         service.showHud("YT: Searching '$query'...")
         HymForegroundService.updateGuard(service, "Fetching YouTube #$index for $query")
@@ -100,7 +98,6 @@ object FastPipelines {
         } else {
             picked.url
         }
-
         return deliverWhatsAppMessage(service, contact, contactAlt, finalMsg, "YT #$index")
     }
 
@@ -142,7 +139,7 @@ object FastPipelines {
         val match = NativeTools.findBestContact(service, contact, contactAlt)
 
         if (match == null) {
-            ConfigStore.log("[PIPELINE] Contact '$contact' not in phonebook -> copying message & handing to WA UI.")
+            ConfigStore.log("[PIPELINE] Contact '$contact' not in phonebook -> handing to WA UI.")
             service.setClipboardSafe(message)
             service.openApp("whatsapp")
             delay(1600)
@@ -155,9 +152,7 @@ object FastPipelines {
         HymForegroundService.updateGuard(service, "$tag -> Opening WhatsApp (${match.name})")
 
         val opened = NativeTools.openWhatsAppChat(service, match.phone, message)
-        if (!opened) {
-            return PipelineResult(true, false, "Failed to launch WhatsApp.")
-        }
+        if (!opened) return PipelineResult(true, false, "Failed to launch WhatsApp.")
 
         service.showHud("WA: Clicking Send...")
         val sent = waitAndClickWhatsAppSend(service)
@@ -195,9 +190,8 @@ object FastPipelines {
                 val postRoot = ScreenReader.findTargetRoot(service)
                 val sendGone = postRoot == null || findWhatsAppSendNode(postRoot, sh) == null
                 val inputCleared = postRoot != null && !hasWhatsAppTypedText(postRoot)
-                if (sendGone || inputCleared) {
-                    return true
-                }
+                if (sendGone || inputCleared) return true
+
                 delay(450)
                 val postRoot2 = ScreenReader.findTargetRoot(service)
                 if (postRoot2 == null || findWhatsAppSendNode(postRoot2, sh) == null || !hasWhatsAppTypedText(postRoot2)) {
@@ -325,7 +319,7 @@ object FastPipelines {
 
         if (!searchClicked) {
             val fbGoal = "We opened $app. Tap the Search icon, type '$query' and submit search, then return done."
-            return PipelineResult(false, false, "Handing search to UI agent", fbGoal)
+            return PipelineResult(false, false, "Handing search to UI/SoM agent", fbGoal)
         }
 
         service.showHud("Searching '$query'...")
@@ -373,7 +367,7 @@ object FastPipelines {
         }
 
         val fbGoal = "We are in $app. Type '$query' into search and submit search, then return done."
-        return PipelineResult(false, false, "Handing to UI agent", fbGoal)
+        return PipelineResult(false, false, "Handing to UI/SoM agent", fbGoal)
     }
 
     private fun findSearchTriggerNode(root: AccessibilityNodeInfo, screenH: Int): AccessibilityNodeInfo? {

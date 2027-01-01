@@ -150,7 +150,7 @@ class HymForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("HYM AI Running")
+            .setContentTitle("HYM AI v3.0 Running")
             .setContentText(status)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

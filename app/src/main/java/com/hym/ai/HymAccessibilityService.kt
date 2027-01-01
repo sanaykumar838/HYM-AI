@@ -68,17 +68,31 @@ class HymAccessibilityService : AccessibilityService() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var wm: WindowManager? = null
     private var hudView: View? = null
-    private var hudParams: WindowManager.LayoutParams? = null
     private var hudStatusTv: TextView? = null
+    private var hudPauseBtn: TextView? = null
+    var overlaySheet: OverlaySheet? = null
+        private set
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        ConfigStore.log("HYM AI v2.2 Pro Engine CONNECTED.")
+        overlaySheet = OverlaySheet(this)
+        if (ConfigStore.isPillEnabled(this)) {
+            overlaySheet?.showPill()
+        }
+        ConfigStore.log("HYM AI v3.0 Liquid Glass Engine CONNECTED.")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
+        if (pkg.isNotEmpty() && pkg != "com.hym.ai" && pkg != "com.android.systemui") {
+            val root = rootInActiveWindow
+            if (root != null) {
+                ScreenContextStore.recordIfSafe(root)
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -88,11 +102,13 @@ class HymAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         AgentEngine.stop(this)
         hideHud()
+        overlaySheet?.destroyAll()
+        overlaySheet = null
         instance = null
         super.onDestroy()
     }
 
-    fun showHud(status: String) {
+    fun showHud(status: String, paused: Boolean = AgentEngine.isPaused) {
         uiHandler.post {
             try {
                 if (hudView == null) {
@@ -107,11 +123,15 @@ class HymAccessibilityService : AccessibilityService() {
                         PixelFormat.TRANSLUCENT
                     ).apply {
                         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                        y = 70
+                        y = 66
                     }
 
                     v.findViewById<TextView>(R.id.hudStopBtn).setOnClickListener {
                         AgentEngine.stop(this)
+                    }
+                    val pBtn = v.findViewById<TextView>(R.id.hudPauseBtn)
+                    pBtn.setOnClickListener {
+                        AgentEngine.togglePause(this)
                     }
 
                     var initX = 0
@@ -139,10 +159,11 @@ class HymAccessibilityService : AccessibilityService() {
 
                     wm?.addView(v, params)
                     hudView = v
-                    hudParams = params
                     hudStatusTv = v.findViewById(R.id.hudStatus)
+                    hudPauseBtn = pBtn
                 }
                 hudStatusTv?.text = status
+                hudPauseBtn?.text = if (paused) "RESUME" else "PAUSE"
             } catch (_: Exception) {
             }
         }
@@ -156,8 +177,8 @@ class HymAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
             }
             hudView = null
-            hudParams = null
             hudStatusTv = null
+            hudPauseBtn = null
         }
     }
 
@@ -290,6 +311,7 @@ class HymAccessibilityService : AccessibilityService() {
             delay(400)
         }
         val root = ScreenReader.findTargetRoot(this) ?: return "Input failed: no active window."
+        if (PrivacyShield.isSensitiveScreen(root) != null) return "Blocked by Privacy Shield."
         val node = findInputNode(root, targetEl?.rect) ?: return "No editable field found."
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -337,13 +359,13 @@ class HymAccessibilityService : AccessibilityService() {
 
     fun findInputNode(root: AccessibilityNodeInfo, targetRect: Rect?): AccessibilityNodeInfo? {
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) return focused
+        if (focused != null && focused.isEditable && !focused.isPassword) return focused
 
         var bestMatch: AccessibilityNodeInfo? = null
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 30 || bestMatch != null) return
             val isEdit = n.isEditable || (n.className?.toString()?.contains("EditText") == true)
-            if (isEdit && n.isVisibleToUser) {
+            if (isEdit && n.isVisibleToUser && !n.isPassword) {
                 if (targetRect == null) {
                     bestMatch = n
                     return

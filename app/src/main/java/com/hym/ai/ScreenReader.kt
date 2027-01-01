@@ -9,6 +9,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
@@ -31,14 +32,24 @@ data class ScreenSnapshot(
     val lines: List<String>,
     val elements: Map<Int, UiElement>,
     val signature: String,
-    val activePackage: String
+    val activePackage: String,
+    val privacyReason: String? = null
 )
 
 object ScreenReader {
 
+    @Volatile
+    private var lastShotMs: Long = 0L
+
     fun captureUi(service: AccessibilityService, maxElements: Int = 42): ScreenSnapshot {
         val root = findTargetRoot(service)
             ?: return ScreenSnapshot(emptyList(), emptyMap(), "empty", "unknown")
+
+        val shieldReason = PrivacyShield.isSensitiveScreen(root)
+        if (shieldReason != null) {
+            val pkg = root.packageName?.toString() ?: "protected"
+            return ScreenSnapshot(emptyList(), emptyMap(), "shield_$pkg", pkg, privacyReason = shieldReason)
+        }
 
         val dm = service.resources.displayMetrics
         val sw = dm.widthPixels.coerceAtLeast(1)
@@ -53,7 +64,7 @@ object ScreenReader {
             val count = node.childCount
             for (i in 0 until count) {
                 val c = node.getChild(i) ?: continue
-                if (!c.isVisibleToUser) continue
+                if (!c.isVisibleToUser || c.isPassword) continue
                 val cls = c.className?.toString()?.substringAfterLast('.') ?: ""
                 if (c.isClickable || c.isEditable || cls.contains("EditText")) continue
                 val t = c.text?.toString()?.trim().orEmpty()
@@ -72,7 +83,7 @@ object ScreenReader {
             if (pkg.isNotEmpty() && pkg != "com.android.systemui" && pkg != "com.hym.ai") {
                 pkgCounts[pkg] = (pkgCounts[pkg] ?: 0) + 1
             }
-            if (!node.isVisibleToUser) return
+            if (!node.isVisibleToUser || node.isPassword) return
 
             val rect = Rect()
             node.getBoundsInScreen(rect)
@@ -207,8 +218,18 @@ object ScreenReader {
         return active
     }
 
-    suspend fun captureScreenshotJpegBase64(service: AccessibilityService): String? {
+    suspend fun captureScaledSoftwareBitmap(service: AccessibilityService, maxHeight: Int = 720): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val root = findTargetRoot(service)
+        if (PrivacyShield.isSensitiveScreen(root) != null) return null
+
+        // Enforce 1.2s Android screenshot rate-limit guard
+        val elapsed = System.currentTimeMillis() - lastShotMs
+        if (elapsed < 1200L) {
+            delay(1200L - elapsed)
+        }
+        lastShotMs = System.currentTimeMillis()
+
         return suspendCancellableCoroutine { cont ->
             try {
                 service.takeScreenshot(
@@ -223,23 +244,21 @@ object ScreenReader {
                                     if (cont.isActive) cont.resume(null)
                                     return
                                 }
-                                val softBmp: Bitmap? = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                val softBmp: Bitmap? = hwBmp.copy(Bitmap.Config.ARGB_8888, true)
                                 hwBmp.recycle()
                                 if (softBmp == null) {
                                     if (cont.isActive) cont.resume(null)
                                     return
                                 }
-                                val scaled = if (softBmp.height > 720) {
-                                    val nw = (softBmp.width * (720f / softBmp.height)).toInt().coerceAtLeast(1)
-                                    Bitmap.createScaledBitmap(softBmp, nw, 720, true).also { softBmp.recycle() }
+                                val finalBmp = if (softBmp.height > maxHeight) {
+                                    val nw = (softBmp.width * (maxHeight.toFloat() / softBmp.height)).toInt().coerceAtLeast(1)
+                                    val scaled = Bitmap.createScaledBitmap(softBmp, nw, maxHeight, true)
+                                    softBmp.recycle()
+                                    if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
                                 } else {
                                     softBmp
                                 }
-                                val baos = ByteArrayOutputStream()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, 60, baos)
-                                scaled.recycle()
-                                val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-                                if (cont.isActive) cont.resume(b64)
+                                if (cont.isActive) cont.resume(finalBmp)
                             } catch (_: Exception) {
                                 if (cont.isActive) cont.resume(null)
                             } finally {
@@ -255,6 +274,17 @@ object ScreenReader {
             } catch (_: Exception) {
                 if (cont.isActive) cont.resume(null)
             }
+        }
+    }
+
+    suspend fun captureScreenshotJpegBase64(service: AccessibilityService): String? {
+        val bmp = captureScaledSoftwareBitmap(service, 720) ?: return null
+        return try {
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 62, baos)
+            Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        } finally {
+            bmp.recycle()
         }
     }
 

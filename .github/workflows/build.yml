@@ -14,6 +14,28 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+
+      - name: Extract App Version
+        id: ver
+        run: |
+          VNAME=$(grep 'versionName' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          [ -z "$VNAME" ] && VNAME="3.0.0"
+          echo "vname=$VNAME" >> $GITHUB_OUTPUT
+
+      - name: Notify Telegram - Build Started
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            COMMIT_MSG=$(git log -1 --pretty=%s)
+            MSG="🚀 HYM AI Build #${{ github.run_number }} Started%0A📦 Version: v${{ steps.ver.outputs.vname }}%0A📝 Update: ${COMMIT_MSG}%0A⏳ Compiling & signing APK..."
+            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -d "chat_id=${TG_CHAT_ID}" \
+              -d "text=${MSG}" > /dev/null
+          fi
 
       - name: Decode Fixed Signing Key
         env:
@@ -23,7 +45,7 @@ jobs:
             echo "$HYM_KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > hym-signing-key.jks
             echo "Fixed signing key decoded successfully."
           else
-            echo "WARNING: HYM_KEYSTORE_B64 secret is empty! Building with default debug key."
+            echo "WARNING: HYM_KEYSTORE_B64 secret is empty! Building with debug key."
           fi
 
       - name: Setup Java 17
@@ -40,7 +62,9 @@ jobs:
       - name: Build Signed APK
         env:
           HYM_KS_PASS: ${{ secrets.HYM_KS_PASS }}
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon 2>&1 | tee build.log
 
       - name: Prepare Release APK
         run: |
@@ -51,30 +75,59 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v2.2.0-b${{ github.run_number }}"
+          TAG="v${{ steps.ver.outputs.vname }}-b${{ github.run_number }}"
+          CHANGES=$(git log -3 --pretty=format:"• %s")
           gh release create "$TAG" HYM-AI.apk \
             --title "HYM AI $TAG" \
-            --notes "Automated build #${{ github.run_number }} (${{ github.sha }})" \
-            --latest || echo "Release step skipped"
+            --notes "$CHANGES" \
+            --latest || echo "Release skipped"
 
-      - name: Send APK to Telegram
+      - name: Send APK & Update Log to Telegram
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
-            CAPTION="HYM AI v2.2.0 (Build #${{ github.run_number }}) Ready! Tap to Update."
+            APK_SIZE=$(du -h HYM-AI.apk | cut -f1)
+            CHANGES=$(git log -3 --pretty=format:"• %s" | head -c 450)
+            CAPTION="✅ HYM AI v${{ steps.ver.outputs.vname }} (Build #${{ github.run_number }}) Ready!
+📦 Size: ${APK_SIZE}
+📝 Update Log:
+${CHANGES}
+
+Tap APK below to Update."
             curl -s -F "chat_id=$TG_CHAT_ID" \
                  -F "document=@HYM-AI.apk" \
                  -F "caption=$CAPTION" \
                  "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" > /dev/null
-            echo "Sent APK to Telegram."
-          else
-            echo "Telegram secrets not set; skipping Telegram push."
+          fi
+
+      - name: Notify Telegram - Build Failed + Error Log
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            ERR_SNIP=$(grep -i -E "e: |error:|failure|exception|failed|unresolved" build.log 2>/dev/null | tail -n 18 | head -c 1400)
+            [ -z "$ERR_SNIP" ] && ERR_SNIP="Build failed before Gradle log. Check GitHub Actions."
+            MSG="❌ HYM AI Build #${{ github.run_number }} FAILED!
+
+Error Log:
+${ERR_SNIP}"
+            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=${MSG}" > /dev/null
+            if [ -f build.log ]; then
+              curl -s -F "chat_id=$TG_CHAT_ID" \
+                   -F "document=@build.log" \
+                   -F "caption=Full build.log (#${{ github.run_number }})" \
+                   "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" > /dev/null
+            fi
           fi
 
       - name: Upload Backup Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HYM-AI-v2.2-b${{ github.run_number }}
+          name: HYM-AI-v${{ steps.ver.outputs.vname }}-b${{ github.run_number }}
           path: HYM-AI.apk

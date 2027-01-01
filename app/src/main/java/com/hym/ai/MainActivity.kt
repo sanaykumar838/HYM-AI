@@ -1,6 +1,7 @@
 package com.hym.ai
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,14 +10,18 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,26 +32,35 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val REQ_CONTACTS = 101
         private const val REQ_NOTIF = 102
+        private const val REQ_AUDIO = 103
     }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private lateinit var tvEngineStatus: TextView
-    private lateinit var btnOtaUpdate: TextView
     private lateinit var tvContactsBadge: TextView
     private lateinit var tvBatteryBadge: TextView
+    private lateinit var btnTogglePill: TextView
+    private lateinit var btnOtaUpdate: TextView
+    private lateinit var settingsDrawer: ScrollView
+    private lateinit var logsDrawer: LinearLayout
+    private lateinit var rvChat: RecyclerView
     private lateinit var etGoal: EditText
-    private lateinit var btnLaunch: TextView
-    private lateinit var btnStop: TextView
-    private lateinit var settingsPanel: LinearLayout
-    private lateinit var tvSettingsArrow: TextView
+    private lateinit var btnSend: TextView
+    private lateinit var btnMic: TextView
+    private lateinit var btnVoiceLang: TextView
+
     private lateinit var etGroqKeys: EditText
     private lateinit var etGeminiKeys: EditText
     private lateinit var etOrKeys: EditText
     private lateinit var etMaxSteps: EditText
     private lateinit var cbVision: CheckBox
     private lateinit var cbSmartFirst: CheckBox
+    private lateinit var cbAlwaysAsk: CheckBox
     private lateinit var tvLogs: TextView
+
+    private lateinit var chatAdapter: ChatAdapter
+    private lateinit var voiceHelper: VoiceHelper
 
     private var pendingRelease: OtaRelease? = null
     private var isDownloadingOta = false
@@ -55,31 +69,148 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        bindViews()
+        setupChat()
+        setupVoice()
+        setupListeners()
+        loadSettingsIntoUi()
+
+        if (!ConfigStore.hasAnyKey(this)) {
+            showDrawer(settings = true, logs = false)
+        }
+        checkUpdates(manual = false)
+    }
+
+    private fun bindViews() {
         tvEngineStatus = findViewById(R.id.tvEngineStatus)
-        btnOtaUpdate = findViewById(R.id.btnOtaUpdate)
         tvContactsBadge = findViewById(R.id.tvContactsBadge)
         tvBatteryBadge = findViewById(R.id.tvBatteryBadge)
+        btnTogglePill = findViewById(R.id.btnTogglePill)
+        btnOtaUpdate = findViewById(R.id.btnOtaUpdate)
+        settingsDrawer = findViewById(R.id.settingsDrawer)
+        logsDrawer = findViewById(R.id.logsDrawer)
+        rvChat = findViewById(R.id.rvChat)
         etGoal = findViewById(R.id.etGoal)
-        btnLaunch = findViewById(R.id.btnLaunch)
-        btnStop = findViewById(R.id.btnStop)
-        settingsPanel = findViewById(R.id.settingsPanel)
-        tvSettingsArrow = findViewById(R.id.tvSettingsArrow)
+        btnSend = findViewById(R.id.btnSend)
+        btnMic = findViewById(R.id.btnMic)
+        btnVoiceLang = findViewById(R.id.btnVoiceLang)
+
         etGroqKeys = findViewById(R.id.etGroqKeys)
         etGeminiKeys = findViewById(R.id.etGeminiKeys)
         etOrKeys = findViewById(R.id.etOrKeys)
         etMaxSteps = findViewById(R.id.etMaxSteps)
         cbVision = findViewById(R.id.cbVision)
         cbSmartFirst = findViewById(R.id.cbSmartFirst)
+        cbAlwaysAsk = findViewById(R.id.cbAlwaysAsk)
         tvLogs = findViewById(R.id.tvLogs)
+    }
 
-        loadSettingsIntoUi()
-        if (!ConfigStore.hasAnyKey(this)) {
-            setSettingsVisible(true)
-        }
+    private fun setupChat() {
+        chatAdapter = ChatAdapter(
+            onAllow = { msg ->
+                ensureNotifPermission()
+                ChatManager.approvePlan(this, msg) {
+                    moveTaskToBack(true)
+                }
+            },
+            onCancel = { msg ->
+                ChatManager.cancelPlan(this, msg)
+            }
+        )
+        val lm = LinearLayoutManager(this).apply { stackFromEnd = true }
+        rvChat.layoutManager = lm
+        rvChat.adapter = chatAdapter
+    }
 
+    private fun setupVoice() {
+        updateVoiceLangBadge()
+        voiceHelper = VoiceHelper(
+            ctx = this,
+            onListening = { listening ->
+                btnMic.text = if (listening) "🔴" else "🎤"
+            },
+            onResult = { spoken ->
+                etGoal.setText(spoken)
+                etGoal.setSelection(spoken.length)
+                sendCurrentInput()
+            },
+            onError = { err ->
+                Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun setupListeners() {
         tvEngineStatus.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             Toast.makeText(this, "Turn ON 'HYM AI Engine'", Toast.LENGTH_LONG).show()
+        }
+
+        tvContactsBadge.setOnClickListener {
+            if (!hasContactsPermission()) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_CONTACTS), REQ_CONTACTS)
+            } else {
+                Toast.makeText(this, "Contacts READY", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        tvBatteryBadge.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                Toast.makeText(this, "Set HYM AI to 'No restrictions'", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            }
+        }
+
+        btnTogglePill.setOnClickListener {
+            val svc = HymAccessibilityService.instance
+            if (svc == null) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Toast.makeText(this, "আগে HYM AI Engine অন করো!", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            val overlay = svc.overlaySheet ?: return@setOnClickListener
+            if (overlay.isPillShowing()) {
+                overlay.hidePill()
+                Toast.makeText(this, "Floating Glass Pill OFF", Toast.LENGTH_SHORT).show()
+            } else {
+                overlay.showPill()
+                Toast.makeText(this, "Floating Glass Pill ON — যেকোনো অ্যাপ থেকে ট্যাপ করো!", Toast.LENGTH_SHORT).show()
+            }
+            refreshBadges()
+        }
+
+        findViewById<TextView>(R.id.btnOpenSettings).setOnClickListener {
+            val show = settingsDrawer.visibility != View.VISIBLE
+            showDrawer(settings = show, logs = false)
+        }
+
+        findViewById<TextView>(R.id.btnOpenLogs).setOnClickListener {
+            val show = logsDrawer.visibility != View.VISIBLE
+            showDrawer(settings = false, logs = show)
+        }
+
+        findViewById<TextView>(R.id.btnCloseLogs).setOnClickListener {
+            showDrawer(settings = false, logs = false)
+        }
+
+        findViewById<TextView>(R.id.btnClearLogs).setOnClickListener {
+            ConfigStore.clearLogs()
+        }
+
+        findViewById<TextView>(R.id.btnClearChat).setOnClickListener {
+            ChatManager.clearAll(this)
+            Toast.makeText(this, "Chat cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        findViewById<TextView>(R.id.btnMemoryMgr).setOnClickListener {
+            showMemoryDialog()
+        }
+
+        findViewById<TextView>(R.id.btnCheckOta).setOnClickListener {
+            Toast.makeText(this, "Checking GitHub Releases...", Toast.LENGTH_SHORT).show()
+            checkUpdates(manual = true)
         }
 
         btnOtaUpdate.setOnClickListener {
@@ -93,35 +224,9 @@ class MainActivity : AppCompatActivity() {
                 isDownloadingOta = false
                 if (!ok) {
                     btnOtaUpdate.text = "⬇ UPDATE ${rel.tag} (${rel.sizeMb}) — TAP TO RETRY"
-                    Toast.makeText(this@MainActivity, "Allow 'Install unknown apps' for HYM AI if prompted, then tap again.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Allow 'Install unknown apps' then tap again.", Toast.LENGTH_LONG).show()
                 }
             }
-        }
-
-        findViewById<TextView>(R.id.btnCheckOta).setOnClickListener {
-            Toast.makeText(this, "Checking GitHub Releases...", Toast.LENGTH_SHORT).show()
-            checkUpdates(manual = true)
-        }
-
-        tvContactsBadge.setOnClickListener {
-            if (!hasContactsPermission()) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_CONTACTS), REQ_CONTACTS)
-            } else {
-                Toast.makeText(this, "Contacts Tool is READY", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        tvBatteryBadge.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                Toast.makeText(this, "Set HYM AI to 'No restrictions' / 'Don't optimize'", Toast.LENGTH_LONG).show()
-            } catch (_: Exception) {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
-            }
-        }
-
-        findViewById<LinearLayout>(R.id.btnToggleSettings).setOnClickListener {
-            setSettingsVisible(settingsPanel.visibility != View.VISIBLE)
         }
 
         findViewById<TextView>(R.id.btnSaveConfig).setOnClickListener {
@@ -133,52 +238,125 @@ class MainActivity : AppCompatActivity() {
                 etOrKeys.text.toString(),
                 steps,
                 cbVision.isChecked,
-                cbSmartFirst.isChecked
+                cbSmartFirst.isChecked,
+                cbAlwaysAsk.isChecked
             )
             val total = ConfigStore.getGroqKeys(this).size +
                 ConfigStore.getGeminiKeys(this).size +
                 ConfigStore.getOrKeys(this).size
-            Toast.makeText(this, "Saved! Active API Keys: $total", Toast.LENGTH_SHORT).show()
-            ConfigStore.log("Saved -> Gem:${ConfigStore.getGeminiKeys(this).size} | Groq:${ConfigStore.getGroqKeys(this).size} | OR:${ConfigStore.getOrKeys(this).size}")
-            setSettingsVisible(false)
+            Toast.makeText(this, "Saved! Active Keys: $total", Toast.LENGTH_SHORT).show()
+            showDrawer(settings = false, logs = false)
         }
 
-        btnLaunch.setOnClickListener {
-            val goal = etGoal.text.toString().trim()
-            if (goal.isEmpty()) {
-                Toast.makeText(this, "Write a command first!", Toast.LENGTH_SHORT).show()
+        // Composer: Voice Lang + Mic + Auto-Clear Send
+        btnVoiceLang.setOnClickListener {
+            ConfigStore.toggleVoiceLang(this)
+            updateVoiceLangBadge()
+        }
+
+        btnMic.setOnClickListener {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
                 return@setOnClickListener
             }
-            if (!ConfigStore.hasAnyKey(this)) {
-                setSettingsVisible(true)
-                Toast.makeText(this, "Add at least 1 free API Key first!", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
+            if (voiceHelper.isListening()) {
+                voiceHelper.stop()
+            } else {
+                voiceHelper.start(ConfigStore.getVoiceLang(this))
             }
-            val svc = HymAccessibilityService.instance
-            if (svc == null) {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                Toast.makeText(this, "Enable 'HYM AI Engine' in Accessibility first!", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
-            }
-            AgentEngine.startGoal(svc, goal)
+        }
+
+        btnSend.setOnClickListener { sendCurrentInput() }
+        etGoal.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendCurrentInput()
+                true
+            } else false
+        }
+
+        // 1-Tap Quick Routine Chips
+        findViewById<TextView>(R.id.chipReadScreen).setOnClickListener {
+            submitDirectPrompt("শেষ স্ক্রিনে কী লেখা ছিল সংক্ষেপে বলো।")
+        }
+        findViewById<TextView>(R.id.chipYtWa).setOnClickListener {
+            etGoal.setText("YouTube-e MrBeast search kore 3 no. video WhatsApp-e Suman ke pathao")
+            etGoal.setSelection(etGoal.text.length)
+            etGoal.requestFocus()
+        }
+        findViewById<TextView>(R.id.chipStudyAlarm).setOnClickListener {
+            submitDirectPrompt("Sokal 7:30-e Study alarm set koro")
+        }
+        findViewById<TextView>(R.id.chipFbSearch).setOnClickListener {
+            etGoal.setText("Facebook-e tech news search koro")
+            etGoal.setSelection(etGoal.text.length)
+            etGoal.requestFocus()
+        }
+        findViewById<TextView>(R.id.chipStopNow).setOnClickListener {
+            AgentEngine.stop(HymAccessibilityService.instance)
+            Toast.makeText(this, "Stopped", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun sendCurrentInput() {
+        val text = etGoal.text.toString().trim()
+        if (text.isEmpty()) return
+        // AUTO-CLEAR INPUT BOX immediately!
+        etGoal.setText("")
+        showDrawer(settings = false, logs = false)
+        submitDirectPrompt(text)
+    }
+
+    private fun submitDirectPrompt(text: String) {
+        ensureNotifPermission()
+        ChatManager.sendUserMessage(this, text, fromOverlay = false) {
             moveTaskToBack(true)
         }
+    }
 
-        btnStop.setOnClickListener {
-            AgentEngine.stop(HymAccessibilityService.instance)
-            Toast.makeText(this, "HYM AI Stopped", Toast.LENGTH_SHORT).show()
+    private fun showDrawer(settings: Boolean, logs: Boolean) {
+        settingsDrawer.visibility = if (settings) View.VISIBLE else View.GONE
+        logsDrawer.visibility = if (logs) View.VISIBLE else View.GONE
+        rvChat.visibility = if (settings || logs) View.GONE else View.VISIBLE
+    }
+
+    private fun showMemoryDialog() {
+        val facts = MemoryStore.getFacts(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(42, 24, 42, 16)
         }
-
-        findViewById<TextView>(R.id.btnClearLogs).setOnClickListener {
-            ConfigStore.clearLogs()
+        val listText = if (facts.isEmpty()) {
+            "এখনো কোনো মেমোরি সেভ নেই।\nচ্যাটে বলো 'মনে রেখো বস = 017...' অথবা নিচে যোগ করো:"
+        } else {
+            facts.entries.joinToString("\n") { "• ${it.key} → ${it.value}" }
         }
+        val tv = TextView(this).apply {
+            text = listText
+            textSize = 13f
+        }
+        val etKey = EditText(this).apply { hint = "নাম / শর্টকাট (যেমন: Boss)" }
+        val etVal = EditText(this).apply { hint = "মান / নম্বর (যেমন: 017...)" }
+        container.addView(tv)
+        container.addView(etKey)
+        container.addView(etVal)
 
-        checkUpdates(manual = false)
+        AlertDialog.Builder(this)
+            .setTitle("🧠 Nickname & Memory")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                val k = etKey.text.toString().trim()
+                val v = etVal.text.toString().trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    MemoryStore.saveFact(this, k, v)
+                    Toast.makeText(this, "Saved: $k", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("Clear All") { _, _ ->
+                for (k in facts.keys) MemoryStore.removeFact(this, k)
+                Toast.makeText(this, "Memory cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun checkUpdates(manual: Boolean) {
@@ -188,9 +366,8 @@ class MainActivity : AppCompatActivity() {
                 pendingRelease = rel
                 btnOtaUpdate.text = "⬇ UPDATE AVAILABLE (${rel.tag} • ${rel.sizeMb}) — TAP TO INSTALL"
                 btnOtaUpdate.visibility = View.VISIBLE
-                ConfigStore.log("[OTA] New build ready: ${rel.tag}")
             } else if (manual) {
-                Toast.makeText(this@MainActivity, "You are on the latest version!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Latest version installed!", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -199,16 +376,40 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshBadges()
         ConfigStore.setLogListener { text -> tvLogs.text = text }
+        ChatManager.setChatListener(this) { list ->
+            chatAdapter.submitList(list)
+            if (list.isNotEmpty()) {
+                rvChat.scrollToPosition(list.size - 1)
+            }
+        }
     }
 
     override fun onPause() {
         ConfigStore.setLogListener(null)
+        ChatManager.setChatListener(this, null)
+        voiceHelper.stop()
         super.onPause()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshBadges()
+        if (requestCode == REQ_AUDIO && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            voiceHelper.start(ConfigStore.getVoiceLang(this))
+        }
+    }
+
+    private fun ensureNotifPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        }
+    }
+
+    private fun updateVoiceLangBadge() {
+        val lang = ConfigStore.getVoiceLang(this)
+        btnVoiceLang.text = if (lang.startsWith("bn")) "BN" else "EN"
     }
 
     private fun hasContactsPermission(): Boolean =
@@ -221,22 +422,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshBadges() {
         val ready = HymAccessibilityService.instance != null
-        tvEngineStatus.text = if (ready) "● ENGINE READY" else "● ENABLE ENGINE"
-        tvEngineStatus.setTextColor(
-            ContextCompat.getColor(this, if (ready) R.color.neon_green else R.color.neon_red)
-        )
+        tvEngineStatus.text = if (ready) "● ENGINE OK" else "● ENABLE ENGINE"
+        tvEngineStatus.setTextColor(ContextCompat.getColor(this, if (ready) R.color.neon_green else R.color.neon_red))
 
         val contactsOk = hasContactsPermission()
-        tvContactsBadge.text = if (contactsOk) "● CONTACTS: READY" else "● CONTACTS: ALLOW"
-        tvContactsBadge.setTextColor(
-            ContextCompat.getColor(this, if (contactsOk) R.color.neon_green else R.color.neon_yellow)
-        )
+        tvContactsBadge.text = if (contactsOk) "● CONTACTS OK" else "● CONTACTS"
+        tvContactsBadge.setTextColor(ContextCompat.getColor(this, if (contactsOk) R.color.neon_green else R.color.neon_yellow))
 
         val batOk = isBatteryUnrestricted()
-        tvBatteryBadge.text = if (batOk) "● ANTI-KILL: ON" else "● ANTI-KILL: FIX"
-        tvBatteryBadge.setTextColor(
-            ContextCompat.getColor(this, if (batOk) R.color.neon_green else R.color.neon_yellow)
-        )
+        tvBatteryBadge.text = if (batOk) "● ANTI-KILL ON" else "● ANTI-KILL"
+        tvBatteryBadge.setTextColor(ContextCompat.getColor(this, if (batOk) R.color.neon_green else R.color.neon_yellow))
+
+        val pillOn = HymAccessibilityService.instance?.overlaySheet?.isPillShowing() == true
+        btnTogglePill.text = if (pillOn) "🫧 Pill ON" else "🫧 Pill"
+        btnTogglePill.setTextColor(ContextCompat.getColor(this, if (pillOn) R.color.neon_cyan else R.color.text_primary))
     }
 
     private fun loadSettingsIntoUi() {
@@ -246,10 +445,6 @@ class MainActivity : AppCompatActivity() {
         etMaxSteps.setText(ConfigStore.getMaxSteps(this).toString())
         cbVision.isChecked = ConfigStore.isVisionEnabled(this)
         cbSmartFirst.isChecked = ConfigStore.isSmartFirst(this)
-    }
-
-    private fun setSettingsVisible(show: Boolean) {
-        settingsPanel.visibility = if (show) View.VISIBLE else View.GONE
-        tvSettingsArrow.text = if (show) "HIDE ▲" else "SHOW ▼"
+        cbAlwaysAsk.isChecked = ConfigStore.isAlwaysAsk(this)
     }
 }

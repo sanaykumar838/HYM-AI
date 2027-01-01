@@ -15,9 +15,9 @@
         android:id="@+id/hudBrand"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="HYM"
+        android:text="✦ HYM"
         android:textColor="@color/neon_cyan"
-        android:textSize="12sp"
+        android:textSize="11sp"
         android:textStyle="bold" />
 
     <TextView
@@ -25,26 +25,41 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginStart="8dp"
-        android:layout_marginEnd="10dp"
+        android:layout_marginEnd="8dp"
         android:ellipsize="end"
         android:maxLines="1"
-        android:maxWidth="215dp"
-        android:text="Ready"
+        android:maxWidth="170dp"
+        android:text="Running..."
         android:textColor="@color/text_primary"
         android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/hudPauseBtn"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="6dp"
+        android:background="@drawable/bg_btn_pause"
+        android:paddingStart="9dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="9dp"
+        android:paddingBottom="4dp"
+        android:text="PAUSE"
+        android:textColor="#06101B"
+        android:textSize="10sp"
+        android:textStyle="bold" />
 
     <TextView
         android:id="@+id/hudStopBtn"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:background="@drawable/bg_btn_danger"
-        android:paddingStart="10dp"
+        android:paddingStart="9dp"
         android:paddingTop="4dp"
-        android:paddingEnd="10dp"
+        android:paddingEnd="9dp"
         android:paddingBottom="4dp"
         android:text="STOP"
         android:textColor="#FFFFFF"
-        android:textSize="11sp"
+        android:textSize="10sp"
         android:textStyle="bold" />
 
 </LinearLayout>
