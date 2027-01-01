@@ -68,9 +68,18 @@ object AgentEngine {
             try {
                 val tStart = System.currentTimeMillis()
                 val pipeName = route.optString("pipeline", "ui_agent").lowercase()
-                ConfigStore.log("=== EXEC (v3.0) [$pipeName]: $rawGoal ===")
+                ConfigStore.log("=== EXEC (v3.1 Dual-Brain) [$pipeName]: $rawGoal ===")
                 service.showHud("Starting $pipeName...", paused = false)
                 delay(250)
+
+                val planSteps = ArrayList<String>()
+                val stepsArr = route.optJSONArray("steps")
+                if (stepsArr != null) {
+                    for (i in 0 until stepsArr.length()) {
+                        val s = stepsArr.optString(i).trim()
+                        if (s.isNotEmpty()) planSteps.add(s)
+                    }
+                }
 
                 var uiGoal = route.optString("clean_goal").ifBlank { rawGoal }
                 var autoStopOnSend = false
@@ -99,7 +108,7 @@ object AgentEngine {
                     }
                 }
 
-                val uiSuccess = runFastUiLoop(service, uiGoal, autoStopOnSend)
+                val uiSuccess = runDualBrainUiLoop(service, uiGoal, planSteps, autoStopOnSend)
                 if (chatMsgId != -1L) {
                     ChatManager.updatePlanState(service, chatMsgId, if (uiSuccess) "done" else "failed")
                 }
@@ -151,27 +160,47 @@ object AgentEngine {
         }
     }
 
-    private suspend fun runFastUiLoop(
+    private fun formatChecklist(steps: List<String>, activeIdx: Int): String {
+        if (steps.isEmpty()) return ""
+        return steps.mapIndexed { idx, s ->
+            val mark = when {
+                idx < activeIdx -> "[✓]"
+                idx == activeIdx -> "[>]"
+                else -> "[ ]"
+            }
+            "$mark $s"
+        }.joinToString(" | ")
+    }
+
+    private suspend fun runDualBrainUiLoop(
         service: HymAccessibilityService,
         goal: String,
+        checklist: List<String>,
         autoStopOnSend: Boolean
     ): Boolean {
         val maxSteps = ConfigStore.getMaxSteps(service)
         val visionAllowed = ConfigStore.isVisionEnabled(service)
         val history = ArrayList<String>()
         val uiSigs = ArrayList<String>()
+        val scratchpad = LinkedHashMap<String, String>()
+
+        var checklistIdx = 0
         var memory = ""
         var lastFeedback = ""
         var prevSig = ""
         var lastActDesc = ""
         var messageSentAlready = false
+        var lastReplanStep = -5
+
+        if (checklist.isNotEmpty()) {
+            ConfigStore.log("[CHECKLIST] ${checklist.joinToString(" -> ")}")
+        }
 
         for (step in 1..maxSteps) {
             if (!isRunning) return false
             waitIfPaused()
             if (!isRunning) return false
 
-            // On Resume after manual user interaction, flush stale screen context so AI reads fresh state!
             if (resumedFreshFlag) {
                 resumedFreshFlag = false
                 uiSigs.clear()
@@ -183,7 +212,6 @@ object AgentEngine {
             val snap = ScreenReader.captureUi(service, maxElements = 42)
             val uiMs = System.currentTimeMillis() - t0
 
-            // HARD PRIVACY SHIELD AUTO-PAUSE
             if (snap.privacyReason != null) {
                 pause(service, "🛡️ ${snap.privacyReason} — tap RESUME after leaving")
                 waitIfPaused()
@@ -201,25 +229,70 @@ object AgentEngine {
             uiSigs.add(snap.signature)
 
             val stuck2 = uiSigs.size >= 2 && uiSigs[uiSigs.lastIndex] == uiSigs[uiSigs.lastIndex - 1]
+            val checklistStr = formatChecklist(checklist, checklistIdx)
+            val scratchStr = if (scratchpad.isEmpty()) "" else scratchpad.entries.joinToString("; ") { "${it.key}=${it.value}" }
+
             var cmd: JSONObject? = null
             var engine = ""
             var activeSomMarks: Map<Int, Rect> = emptyMap()
 
-            if (snap.lines.size >= 3 && !(stuck2 && visionAllowed)) {
-                val reply = AiClient.decideUiStep(
-                    ctx = service,
-                    goal = goal,
-                    memory = memory,
-                    lastFeedback = lastFeedback,
-                    history = history,
-                    uiLines = snap.lines,
-                    pkg = snap.activePackage,
-                    allowVision = visionAllowed
-                ) { st -> service.showHud("[$step] $st", paused = false) }
-                var resolved = reply.json
-                engine = reply.engine
+            if (stuck2 && (step - lastReplanStep >= 4) && snap.lines.size >= 3) {
+                lastReplanStep = step
+                try {
+                    val rec = AiClient.replanWhenStuck(
+                        ctx = service,
+                        goal = goal,
+                        checklistBlock = checklistStr,
+                        scratchpad = scratchStr,
+                        history = history,
+                        uiLines = snap.lines,
+                        pkg = snap.activePackage
+                    ) { st -> service.showHud("[$step] $st", paused = false) }
+                    val tip = rec.json.optString("recovery_tip", "")
+                    if (tip.isNotBlank()) {
+                        memory = tip
+                        ConfigStore.log("[🧠 RE-PLAN] $tip")
+                    }
+                    cmd = rec.json
+                    engine = rec.engine
+                    uiSigs.clear()
+                } catch (e: Exception) {
+                    ConfigStore.log("[RE-PLAN skip] ${e.message}")
+                }
+            }
 
-                if (resolved.optString("action") == "need_vision" && visionAllowed) {
+            if (cmd == null) {
+                if (snap.lines.size >= 3 && !(stuck2 && visionAllowed)) {
+                    val reply = AiClient.decideUiStep(
+                        ctx = service,
+                        goal = goal,
+                        checklistBlock = checklistStr,
+                        scratchpad = scratchStr,
+                        memory = memory,
+                        lastFeedback = lastFeedback,
+                        history = history,
+                        uiLines = snap.lines,
+                        pkg = snap.activePackage,
+                        allowVision = visionAllowed
+                    ) { st -> service.showHud("[$step] $st", paused = false) }
+                    var resolved = reply.json
+                    engine = reply.engine
+
+                    if (resolved.optString("action") == "need_vision" && visionAllowed) {
+                        val som = SomVision.captureAnnotatedFrame(service, snap)
+                        val vReply = if (som != null) {
+                            activeSomMarks = som.markRects
+                            AiClient.decideSomVisionAction(service, goal, memory, history, som) { st ->
+                                service.showHud("[$step] $st", paused = false)
+                            }
+                        } else null
+                        if (vReply != null) {
+                            resolved = vReply.json
+                            engine = vReply.engine
+                        }
+                    }
+                    cmd = resolved
+                } else if (visionAllowed) {
                     val som = SomVision.captureAnnotatedFrame(service, snap)
                     val vReply = if (som != null) {
                         activeSomMarks = som.markRects
@@ -228,24 +301,10 @@ object AgentEngine {
                         }
                     } else null
                     if (vReply != null) {
-                        resolved = vReply.json
+                        cmd = vReply.json
                         engine = vReply.engine
+                        uiSigs.clear()
                     }
-                }
-                cmd = resolved
-            } else if (visionAllowed) {
-                // Sparse UI (FB Lite / Instagram / Canvas) -> Auto Set-of-Mark Vision!
-                val som = SomVision.captureAnnotatedFrame(service, snap)
-                val vReply = if (som != null) {
-                    activeSomMarks = som.markRects
-                    AiClient.decideSomVisionAction(service, goal, memory, history, som) { st ->
-                        service.showHud("[$step] $st", paused = false)
-                    }
-                } else null
-                if (vReply != null) {
-                    cmd = vReply.json
-                    engine = vReply.engine
-                    uiSigs.clear()
                 }
             }
 
@@ -257,11 +316,25 @@ object AgentEngine {
             val memUpdate = actionCmd.optString("memory", "")
             if (memUpdate.isNotBlank()) memory = memUpdate
 
+            val saveNote = actionCmd.optString("save_note", "").trim()
+            if (saveNote.contains("=")) {
+                val k = saveNote.substringBefore("=").trim()
+                val v = saveNote.substringAfter("=").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    scratchpad[k] = v
+                    ConfigStore.log("[NOTE] Saved $k = $v")
+                }
+            }
+
+            if (actionCmd.optBoolean("step_done", false) && checklistIdx < checklist.size - 1) {
+                checklistIdx++
+                ConfigStore.log("[CHECKLIST] Next -> ${checklist[checklistIdx]}")
+            }
+
             val aiMs = (System.currentTimeMillis() - t0) - uiMs
             val act = actionCmd.optString("action", "?")
             val reason = actionCmd.optString("reason", "")
 
-            // HARD ANTI-REPEAT GUARD in chat apps
             if (messageSentAlready &&
                 snap.activePackage in CHAT_PACKAGES &&
                 (act == "tap_and_paste" || act == "tap_and_type" || act == "type" ||

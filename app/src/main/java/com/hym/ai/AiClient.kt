@@ -17,28 +17,42 @@ data class AiReply(val json: JSONObject, val engine: String)
 object AiClient {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
-    private val FALLBACK_GROQ = listOf(
+    private val FALLBACK_GROQ_FAST = listOf(
         "openai/gpt-oss-20b",
         "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b"
     )
-    private val FALLBACK_GEMINI = listOf(
+    private val FALLBACK_GROQ_SMART = listOf(
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b"
+    )
+    private val FALLBACK_GEMINI_FAST = listOf(
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite",
         "gemini-2.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash"
+        "gemini-3.8-flash"
+    )
+    private val FALLBACK_GEMINI_SMART = listOf(
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-2.5-flash"
     )
     private val FALLBACK_OR_TEXT = listOf("openrouter/free")
     private val FALLBACK_OR_VISION = listOf("openrouter/free")
 
-    @Volatile private var cachedGroqModels: List<String>? = null
-    @Volatile private var cachedGeminiModels: List<String>? = null
+    @Volatile private var cachedGroqFast: List<String>? = null
+    @Volatile private var cachedGroqSmart: List<String>? = null
+    @Volatile private var cachedGeminiFast: List<String>? = null
+    @Volatile private var cachedGeminiSmart: List<String>? = null
     @Volatile private var cachedOrTextModels: List<String>? = null
     @Volatile private var cachedOrVisionModels: List<String>? = null
 
@@ -51,8 +65,10 @@ object AiClient {
     private val orCursor = AtomicInteger(0)
 
     fun clearModelCache() {
-        cachedGroqModels = null
-        cachedGeminiModels = null
+        cachedGroqFast = null
+        cachedGroqSmart = null
+        cachedGeminiFast = null
+        cachedGeminiSmart = null
         cachedOrTextModels = null
         cachedOrVisionModels = null
         deadModels.clear()
@@ -69,8 +85,10 @@ object AiClient {
         cooldownUntil[tag] = System.currentTimeMillis() + (seconds * 1000L)
     }
 
-    private fun getGroqModels(apiKey: String): List<String> {
-        cachedGroqModels?.let { return it }
+    private fun getGroqModels(apiKey: String, smartBrain: Boolean): List<String> {
+        if (smartBrain && cachedGroqSmart != null) return cachedGroqSmart!!
+        if (!smartBrain && cachedGroqFast != null) return cachedGroqFast!!
+
         val discovered = ArrayList<String>()
         try {
             val req = Request.Builder()
@@ -98,19 +116,30 @@ object AiClient {
             }
         } catch (_: Exception) {
         }
-        val prefs = listOf("gpt-oss-20b", "70b", "qwen", "gpt-oss-120b", "llama-4", "llama")
-        discovered.sortBy { id ->
+
+        val fastPrefs = listOf("gpt-oss-20b", "8b", "qwen", "70b", "gpt-oss-120b", "llama")
+        val smartPrefs = listOf("70b", "gpt-oss-120b", "qwen", "llama-4", "gpt-oss-20b", "llama")
+
+        val fastSorted = discovered.sortedBy { id ->
             val low = id.lowercase()
-            val idx = prefs.indexOfFirst { low.contains(it) }
-            if (idx == -1) prefs.size else idx
+            val idx = fastPrefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) fastPrefs.size else idx
         }
-        val result = if (discovered.isNotEmpty()) discovered.take(5) else FALLBACK_GROQ
-        cachedGroqModels = result
-        return result
+        val smartSorted = discovered.sortedBy { id ->
+            val low = id.lowercase()
+            val idx = smartPrefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) smartPrefs.size else idx
+        }
+
+        cachedGroqFast = if (fastSorted.isNotEmpty()) fastSorted.take(5) else FALLBACK_GROQ_FAST
+        cachedGroqSmart = if (smartSorted.isNotEmpty()) smartSorted.take(5) else FALLBACK_GROQ_SMART
+        return if (smartBrain) cachedGroqSmart!! else cachedGroqFast!!
     }
 
-    private fun getGeminiModels(apiKey: String): List<String> {
-        cachedGeminiModels?.let { return it }
+    private fun getGeminiModels(apiKey: String, smartBrain: Boolean): List<String> {
+        if (smartBrain && cachedGeminiSmart != null) return cachedGeminiSmart!!
+        if (!smartBrain && cachedGeminiFast != null) return cachedGeminiFast!!
+
         val discovered = ArrayList<String>()
         try {
             val req = Request.Builder()
@@ -144,18 +173,30 @@ object AiClient {
             }
         } catch (_: Exception) {
         }
-        val prefs = listOf(
+
+        val fastPrefs = listOf(
             "3.5-flash-lite", "3.1-flash-lite", "2.5-flash-lite",
-            "2.5-flash", "3.6-flash", "3.8-flash", "3-flash", "flash"
+            "2.5-flash", "3.6-flash", "3.8-flash", "hydrogen", "helium", "flash"
         )
-        discovered.sortBy { id ->
+        val smartPrefs = listOf(
+            "helium", "hydrogen", "3.8-flash", "3.6-flash",
+            "2.5-flash", "3-flash", "3.5-flash-lite", "2.5-flash-lite", "flash"
+        )
+
+        val fastSorted = discovered.sortedBy { id ->
             val low = id.lowercase()
-            val idx = prefs.indexOfFirst { low.contains(it) }
-            if (idx == -1) prefs.size else idx
+            val idx = fastPrefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) fastPrefs.size else idx
         }
-        val result = if (discovered.isNotEmpty()) discovered.take(5) else FALLBACK_GEMINI
-        cachedGeminiModels = result
-        return result
+        val smartSorted = discovered.sortedBy { id ->
+            val low = id.lowercase()
+            val idx = smartPrefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) smartPrefs.size else idx
+        }
+
+        cachedGeminiFast = if (fastSorted.isNotEmpty()) fastSorted.take(5) else FALLBACK_GEMINI_FAST
+        cachedGeminiSmart = if (smartSorted.isNotEmpty()) smartSorted.take(5) else FALLBACK_GEMINI_SMART
+        return if (smartBrain) cachedGeminiSmart!! else cachedGeminiFast!!
     }
 
     private fun ensureOpenRouterModels() {
@@ -211,10 +252,6 @@ object AiClient {
         cachedOrVisionModels = (visList.take(4) + "openrouter/free").distinct().ifEmpty { FALLBACK_OR_VISION }
     }
 
-    /**
-     * 1-Call Smart Conversational Planner:
-     * Handles normal chat, Live Screen Q&A, Memory saving, and structured Android task planning in ONE API call!
-     */
     fun chatAndPlan(
         ctx: Context,
         userText: String,
@@ -225,7 +262,7 @@ object AiClient {
     ): AiReply {
         val screenBlock = if (screenContext.isNotBlank()) "\nCURRENT/LAST SCREEN:\n$screenContext" else ""
         val prompt = """
-You are HYM AI, a smart, friendly personal Android agent speaking Bangla/Banglish/English matching the user. Address user informally as 'তুমি' in Bangla.
+You are HYM AI, a highly intelligent personal Android agent speaking Bangla/Banglish/English matching the user. Address user informally as 'তুমি' in Bangla.
 Return ONLY valid JSON.
 
 USER MEMORY (nicknames/facts): $savedMemory
@@ -238,11 +275,11 @@ Choose ONE mode:
 1. "chat" -> normal conversation, answering questions, or explaining/writing replies based on CURRENT/LAST SCREEN.
 {"mode":"chat","reply":"concise helpful reply"}
 
-2. "memory_save" -> user explicitly asks to remember a nickname, phone number, or personal fact (e.g. "মনে রেখো বস = 017...").
+2. "memory_save" -> user explicitly asks to remember a nickname, phone number, or personal fact.
 {"mode":"memory_save","memory_key":"Boss","memory_value":"017...","reply":"মনে রাখলাম! এখন থেকে বস বললেই এটা ব্যবহার করবো।"}
 
 3. "plan" -> user wants an action performed on the Android phone (or is modifying a previous unexecuted plan in RECENT CHAT).
-{"mode":"plan","reply":"short friendly confirmation","plan_summary":"1. ...\n2. ...","sensitive":true,"pipeline":"...","query":"","index":1,"contact":"","contact_alt":"","message":"","app":"","hour":7,"minute":0,"label":"","phone":"","clean_goal":""}
+{"mode":"plan","reply":"short friendly confirmation","plan_summary":"1. ...\n2. ...","steps":["sub-goal 1","sub-goal 2"],"sensitive":true,"pipeline":"...","query":"","index":1,"contact":"","contact_alt":"","message":"","app":"","hour":7,"minute":0,"label":"","phone":"","clean_goal":""}
 
 Supported pipelines for mode="plan":
 - "yt_to_whatsapp": YouTube search + send link via WhatsApp (query, index, contact, contact_alt, message) [sensitive=true]
@@ -254,20 +291,65 @@ Supported pipelines for mode="plan":
 - "web_search": Google web search (query) [sensitive=false]
 - "dial": Call someone (contact, contact_alt, phone) [sensitive=true]
 - "alarm": Set alarm (hour, minute, label) [sensitive=false]
-- "ui_agent": Any multi-step app task (Telegram, Instagram comment/like/post, settings, etc.) (clean_goal) [sensitive=true if sending/posting/deleting/paying else false]
+- "ui_agent": Any complex or multi-step app task (Telegram, Instagram, cross-app copy/share, settings, shopping, forms, etc.) (clean_goal, steps) [sensitive=true if sending/posting/deleting/paying else false]
 
 Rules:
+- For "ui_agent" tasks, ALWAYS break the task into 2 to 6 crisp, actionable milestones inside "steps" array!
 - Always set BOTH "contact" and "contact_alt" (English + Bangla spelling) for contacts.
-- If user refines the previous plan (e.g. "না ৪ নং ভিডিওটা দাও"), merge with RECENT CHAT into a complete updated plan!
+- If user refines the previous plan, merge with RECENT CHAT into a complete updated plan.
 - Keep "reply" and "plan_summary" short, crisp, and natural.
         """.trimIndent()
 
-        return callTextPool(ctx, prompt, maxTokens = 420, requireKey = "mode", onStatus = onStatus)
+        return callTextPool(
+            ctx = ctx,
+            prompt = prompt,
+            maxTokens = 600,
+            requireKey = "mode",
+            smartBrain = true,
+            onStatus = onStatus
+        )
+    }
+
+    fun replanWhenStuck(
+        ctx: Context,
+        goal: String,
+        checklistBlock: String,
+        scratchpad: String,
+        history: List<String>,
+        uiLines: List<String>,
+        pkg: String,
+        onStatus: (String) -> Unit
+    ): AiReply {
+        val prompt = """
+Android Agent STUCK RECOVERY (Smart Brain). Return ONLY JSON.
+GOAL: $goal
+CHECKLIST: $checklistBlock
+SCRATCHPAD: ${scratchpad.ifBlank { "empty" }}
+APP: $pkg
+RECENT FAILED STEPS: ${history.takeLast(5).joinToString(" -> ")}
+CURRENT UI:
+${uiLines.take(35).joinToString("\n")}
+
+Analyze WHY the agent is stuck and give a concrete recovery tip + next best action (e.g., scroll_down, back, open_app, tap_id, or need_vision).
+Return JSON:
+{"recovery_tip":"1 short sentence strategy","action":"tap_id|scroll_down|back|open_app|need_vision|done","id":0,"app":"","reason":"short reason"}
+        """.trimIndent()
+
+        return callTextPool(
+            ctx = ctx,
+            prompt = prompt,
+            maxTokens = 320,
+            requireKey = "action",
+            smartBrain = true,
+            onStatus = onStatus
+        )
     }
 
     fun decideUiStep(
         ctx: Context,
         goal: String,
+        checklistBlock: String,
+        scratchpad: String,
         memory: String,
         lastFeedback: String,
         history: List<String>,
@@ -278,19 +360,27 @@ Rules:
     ): AiReply {
         val uiBlock = uiLines.joinToString("\n")
         val fb = if (lastFeedback.isNotBlank()) "\nLAST: $lastFeedback" else ""
+        val pad = if (scratchpad.isNotBlank()) "\nNOTES: $scratchpad" else ""
+        val chk = if (checklistBlock.isNotBlank()) "\nCHECKLIST: $checklistBlock" else ""
         val vis = if (allowVision) "Use need_vision ONLY if target icon is missing or unlabeled." else "No need_vision."
 
         val prompt = """
 Android UI Agent. Pick 1 next action. Return ONLY JSON.
-GOAL: $goal
+GOAL: $goal$chk$pad
 APP: $pkg | MEMO: ${memory.ifBlank { "start" }}$fb
 RECENT: ${history.takeLast(4).joinToString(" -> ").ifBlank { "none" }}
 UI (B=Btn, IN=Input, T=Text, @x,y=pos%):
 $uiBlock
 
-Rules: Enter never sends messages (tap Send button next). Use submit:true only for search boxes. NEVER paste/type/send the same message twice—once Send is tapped, return done immediately! $vis
+Rules:
+- Focus on the current [>] checklist step. Add "step_done":true when that step finishes.
+- To remember info across apps (price, link, text), add "save_note":"key=value".
+- Enter never sends chat messages (tap Send button next). Use submit:true only for search boxes.
+- NEVER paste/type/send the same message twice—once Send is tapped, return done immediately!
+- $vis
+
 Actions:
-{"memory":"short note","action":"tap_id","id":12,"reason":"5 words"}
+{"memory":"short note","save_note":"","step_done":false,"action":"tap_id","id":12,"reason":"5 words"}
 {"memory":"...","action":"tap_and_type","id":5,"text":"abc","submit":true,"reason":"..."}
 {"memory":"...","action":"tap_and_paste","id":9,"reason":"..."}
 {"memory":"...","action":"open_app","app":"facebook","reason":"..."}
@@ -301,7 +391,14 @@ Actions:
 {"memory":"...","action":"need_vision","reason":"..."}
 {"memory":"done","action":"done","reason":"..."}
         """.trimIndent()
-        return callTextPool(ctx, prompt, maxTokens = 260, requireKey = "action", onStatus = onStatus)
+        return callTextPool(
+            ctx = ctx,
+            prompt = prompt,
+            maxTokens = 280,
+            requireKey = "action",
+            smartBrain = false,
+            onStatus = onStatus
+        )
     }
 
     fun decideSomVisionAction(
@@ -332,7 +429,7 @@ Actions:
 
         val gemKeys = ConfigStore.getGeminiKeys(ctx)
         if (gemKeys.isNotEmpty()) {
-            val models = getGeminiModels(gemKeys[0])
+            val models = getGeminiModels(gemKeys[0], smartBrain = false)
             val startIdx = Math.floorMod(gemCursor.getAndIncrement(), gemKeys.size)
             for (offset in gemKeys.indices) {
                 val ki = (startIdx + offset) % gemKeys.size
@@ -343,7 +440,7 @@ Actions:
                     if (deadModels.contains("gem:$model") || isOnCooldown(mTag)) continue
                     try {
                         onStatus("SoM Vision: Gem#${ki + 1}...")
-                        val obj = callGemini(key, model, prompt, somFrame.jpegB64, "action")
+                        val obj = callGemini(key, model, prompt, somFrame.jpegB64, "action", smartBrain = false)
                         return AiReply(obj, "SoM-Gem#${ki + 1}:$model")
                     } catch (e: Exception) {
                         handleFailure("gem", ki, model, e.message.orEmpty())
@@ -400,10 +497,15 @@ Actions:
         prompt: String,
         maxTokens: Int,
         requireKey: String,
+        smartBrain: Boolean,
         onStatus: (String) -> Unit
     ): AiReply {
         val smartFirst = ConfigStore.isSmartFirst(ctx)
-        val order = if (smartFirst) listOf("gemini", "groq", "openrouter") else listOf("groq", "gemini", "openrouter")
+        val order = if (smartBrain || smartFirst) {
+            listOf("gemini", "groq", "openrouter")
+        } else {
+            listOf("groq", "gemini", "openrouter")
+        }
         var lastErr = "No API keys configured"
         val messages = JSONArray().put(JSONObject().put("role", "user").put("content", prompt))
 
@@ -412,7 +514,7 @@ Actions:
                 "gemini" -> {
                     val gemKeys = ConfigStore.getGeminiKeys(ctx)
                     if (gemKeys.isNotEmpty()) {
-                        val models = getGeminiModels(gemKeys[0])
+                        val models = getGeminiModels(gemKeys[0], smartBrain)
                         val startIdx = Math.floorMod(gemCursor.getAndIncrement(), gemKeys.size)
                         for (offset in gemKeys.indices) {
                             val ki = (startIdx + offset) % gemKeys.size
@@ -422,9 +524,11 @@ Actions:
                                 val mTag = "gem:$ki:$model"
                                 if (deadModels.contains("gem:$model") || isOnCooldown(mTag)) continue
                                 try {
-                                    onStatus("AI: Gem#${ki + 1}...")
-                                    val obj = callGemini(key, model, prompt, null, requireKey)
-                                    return AiReply(obj, "Gem#${ki + 1}:$model")
+                                    val tag = if (smartBrain) "🧠 Brain" else "⚡ Fast"
+                                    onStatus("$tag: Gem#${ki + 1}...")
+                                    val obj = callGemini(key, model, prompt, null, requireKey, smartBrain)
+                                    val prefix = if (smartBrain) "🧠Gem" else "Gem"
+                                    return AiReply(obj, "$prefix#${ki + 1}:$model")
                                 } catch (e: Exception) {
                                     val msg = e.message.orEmpty()
                                     lastErr = "Gem#${ki + 1}($model): $msg"
@@ -438,7 +542,7 @@ Actions:
                 "groq" -> {
                     val groqKeys = ConfigStore.getGroqKeys(ctx)
                     if (groqKeys.isNotEmpty()) {
-                        val models = getGroqModels(groqKeys[0])
+                        val models = getGroqModels(groqKeys[0], smartBrain)
                         val startIdx = Math.floorMod(groqCursor.getAndIncrement(), groqKeys.size)
                         for (offset in groqKeys.indices) {
                             val ki = (startIdx + offset) % groqKeys.size
@@ -565,18 +669,20 @@ Actions:
         model: String,
         prompt: String,
         jpegB64: String?,
-        requireKey: String
+        requireKey: String,
+        smartBrain: Boolean
     ): JSONObject {
-        val tryDisableThinking = model.contains("flash") &&
+        val tryDisableThinking = !smartBrain &&
+            model.contains("flash") &&
             (model.contains("2.5") || model.contains("3.")) &&
             !noThinkingConfigModels.contains(model)
 
         try {
-            return executeGeminiHttp(key, model, prompt, jpegB64, requireKey, tryDisableThinking)
+            return executeGeminiHttp(key, model, prompt, jpegB64, requireKey, tryDisableThinking, smartBrain)
         } catch (e: Exception) {
             if (tryDisableThinking && e.message.orEmpty().contains("HTTP 400")) {
                 noThinkingConfigModels.add(model)
-                return executeGeminiHttp(key, model, prompt, jpegB64, requireKey, false)
+                return executeGeminiHttp(key, model, prompt, jpegB64, requireKey, false, smartBrain)
             }
             throw e
         }
@@ -588,7 +694,8 @@ Actions:
         prompt: String,
         jpegB64: String?,
         requireKey: String,
-        disableThinking: Boolean
+        disableThinking: Boolean,
+        smartBrain: Boolean
     ): JSONObject {
         val parts = JSONArray().put(JSONObject().put("text", prompt))
         if (jpegB64 != null) {
@@ -601,8 +708,8 @@ Actions:
         }
 
         val genCfg = JSONObject()
-            .put("temperature", 0.15)
-            .put("maxOutputTokens", 480)
+            .put("temperature", if (smartBrain) 0.2 else 0.12)
+            .put("maxOutputTokens", if (smartBrain) 1024 else 420)
 
         if (model.startsWith("gemini-")) {
             genCfg.put("responseMimeType", "application/json")
@@ -626,12 +733,18 @@ Actions:
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
             val root = JSONObject(raw)
-            val txt = root.getJSONArray("candidates")
+            val respParts = root.getJSONArray("candidates")
                 .getJSONObject(0)
                 .getJSONObject("content")
                 .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
+            val sb = StringBuilder()
+            for (i in 0 until respParts.length()) {
+                val p = respParts.optJSONObject(i) ?: continue
+                if (!p.optBoolean("thought", false)) {
+                    sb.append(p.optString("text", ""))
+                }
+            }
+            val txt = sb.toString().ifBlank { respParts.getJSONObject(0).optString("text", "") }
             return extractJson(txt, requireKey)
         }
     }
