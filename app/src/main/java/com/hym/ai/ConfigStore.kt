@@ -1,0 +1,100 @@
+package com.hym.ai
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+object ConfigStore {
+    private const val PREFS = "hym_ai_prefs"
+    private const val K_GROQ = "groq_keys"
+    private const val K_GEMINI = "gemini_keys"
+    private const val K_OR = "or_keys"
+    private const val K_STEPS = "max_steps"
+    private const val K_VISION = "vision_enabled"
+    private const val K_SMART = "smart_first"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val logs = ArrayDeque<String>()
+    private var logListener: ((String) -> Unit)? = null
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    fun save(
+        ctx: Context,
+        groqRaw: String,
+        geminiRaw: String,
+        orRaw: String,
+        maxSteps: Int,
+        visionEnabled: Boolean,
+        smartFirst: Boolean
+    ) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(K_GROQ, groqRaw.trim())
+            .putString(K_GEMINI, geminiRaw.trim())
+            .putString(K_OR, orRaw.trim())
+            .putInt(K_STEPS, maxSteps.coerceIn(8, 80))
+            .putBoolean(K_VISION, visionEnabled)
+            .putBoolean(K_SMART, smartFirst)
+            .apply()
+        AiClient.clearModelCache()
+    }
+
+    fun getGroqRaw(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(K_GROQ, "") ?: ""
+
+    fun getGeminiRaw(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(K_GEMINI, "") ?: ""
+
+    fun getOrRaw(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(K_OR, "") ?: ""
+
+    fun getMaxSteps(ctx: Context): Int =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(K_STEPS, 25)
+
+    fun isVisionEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(K_VISION, true)
+
+    fun isSmartFirst(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(K_SMART, true)
+
+    fun parseKeys(raw: String): List<String> =
+        raw.split(Regex("[,\\s\\n]+"))
+            .map { it.trim() }
+            .filter { it.length >= 10 }
+            .distinct()
+
+    fun getGroqKeys(ctx: Context): List<String> = parseKeys(getGroqRaw(ctx))
+    fun getGeminiKeys(ctx: Context): List<String> = parseKeys(getGeminiRaw(ctx))
+    fun getOrKeys(ctx: Context): List<String> = parseKeys(getOrRaw(ctx))
+
+    fun hasAnyKey(ctx: Context): Boolean =
+        getGroqKeys(ctx).isNotEmpty() || getGeminiKeys(ctx).isNotEmpty() || getOrKeys(ctx).isNotEmpty()
+
+    @Synchronized
+    fun log(msg: String) {
+        val line = "[${timeFmt.format(Date())}] $msg"
+        logs.addLast(line)
+        while (logs.size > 180) logs.removeFirst()
+        val snapshot = logs.joinToString("\n")
+        mainHandler.post { logListener?.invoke(snapshot) }
+    }
+
+    @Synchronized
+    fun clearLogs() {
+        logs.clear()
+        mainHandler.post { logListener?.invoke("Logs cleared.") }
+    }
+
+    @Synchronized
+    fun getAllLogs(): String =
+        if (logs.isEmpty()) "HYM AI v2.2 Ready." else logs.joinToString("\n")
+
+    fun setLogListener(listener: ((String) -> Unit)?) {
+        logListener = listener
+        if (listener != null) {
+            listener.invoke(getAllLogs())
+        }
+    }
+}

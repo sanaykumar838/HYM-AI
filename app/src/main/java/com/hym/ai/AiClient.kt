@@ -1,0 +1,673 @@
+package com.hym.ai
+
+import android.content.Context
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+data class AiReply(val json: JSONObject, val engine: String)
+
+object AiClient {
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private val FALLBACK_GROQ = listOf(
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b"
+    )
+    private val FALLBACK_GEMINI = listOf(
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash"
+    )
+    private val FALLBACK_OR_TEXT = listOf("openrouter/free")
+    private val FALLBACK_OR_VISION = listOf("openrouter/free")
+
+    @Volatile private var cachedGroqModels: List<String>? = null
+    @Volatile private var cachedGeminiModels: List<String>? = null
+    @Volatile private var cachedOrTextModels: List<String>? = null
+    @Volatile private var cachedOrVisionModels: List<String>? = null
+
+    private val deadModels: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val noThinkingConfigModels: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val cooldownUntil = ConcurrentHashMap<String, Long>()
+
+    private val gemCursor = AtomicInteger(0)
+    private val groqCursor = AtomicInteger(0)
+    private val orCursor = AtomicInteger(0)
+
+    fun clearModelCache() {
+        cachedGroqModels = null
+        cachedGeminiModels = null
+        cachedOrTextModels = null
+        cachedOrVisionModels = null
+        deadModels.clear()
+        noThinkingConfigModels.clear()
+        cooldownUntil.clear()
+    }
+
+    private fun isOnCooldown(tag: String): Boolean {
+        val until = cooldownUntil[tag] ?: return false
+        return System.currentTimeMillis() < until
+    }
+
+    private fun setCooldown(tag: String, seconds: Long) {
+        cooldownUntil[tag] = System.currentTimeMillis() + (seconds * 1000L)
+    }
+
+    private fun getGroqModels(apiKey: String): List<String> {
+        cachedGroqModels?.let { return it }
+        val discovered = ArrayList<String>()
+        try {
+            val req = Request.Builder()
+                .url("https://api.groq.com/openai/v1/models")
+                .header("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data")
+                    val skip = listOf(
+                        "whisper", "tts", "orpheus", "guard", "safeguard",
+                        "embed", "moderation", "playai", "compound", "speech"
+                    )
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val id = arr.optJSONObject(i)?.optString("id").orEmpty()
+                            val low = id.lowercase()
+                            if (id.isNotEmpty() && skip.none { low.contains(it) }) {
+                                discovered.add(id)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val prefs = listOf("gpt-oss-20b", "70b", "qwen", "gpt-oss-120b", "llama-4", "llama")
+        discovered.sortBy { id ->
+            val low = id.lowercase()
+            val idx = prefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) prefs.size else idx
+        }
+        val result = if (discovered.isNotEmpty()) discovered.take(5) else FALLBACK_GROQ
+        cachedGroqModels = result
+        ConfigStore.log("Groq Live: ${result.take(3).joinToString(", ")}")
+        return result
+    }
+
+    private fun getGeminiModels(apiKey: String): List<String> {
+        cachedGeminiModels?.let { return it }
+        val discovered = ArrayList<String>()
+        try {
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("models")
+                    val skip = listOf(
+                        "tts", "image", "live", "transcribe", "embed", "aqa",
+                        "nano-banana", "imagen", "veo", "genie", "omni", "audio",
+                        "robotics", "computer-use", "pro"
+                    )
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val name = obj.optString("name").removePrefix("models/")
+                            val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
+                            val low = name.lowercase()
+                            if (name.isNotEmpty() &&
+                                methods.contains("generateContent") &&
+                                low.startsWith("gemini-") &&
+                                skip.none { low.contains(it) }
+                            ) {
+                                discovered.add(name)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val prefs = listOf(
+            "3.5-flash-lite", "3.1-flash-lite", "2.5-flash-lite",
+            "2.5-flash", "3.6-flash", "3.8-flash", "3-flash", "flash"
+        )
+        discovered.sortBy { id ->
+            val low = id.lowercase()
+            val idx = prefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) prefs.size else idx
+        }
+        val result = if (discovered.isNotEmpty()) discovered.take(5) else FALLBACK_GEMINI
+        cachedGeminiModels = result
+        ConfigStore.log("Gemini Live: ${result.take(3).joinToString(", ")}")
+        return result
+    }
+
+    private fun ensureOpenRouterModels() {
+        if (cachedOrTextModels != null && cachedOrVisionModels != null) return
+        val textList = ArrayList<String>()
+        val visList = ArrayList<String>()
+        try {
+            val req = Request.Builder()
+                .url("https://openrouter.ai/api/v1/models")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data")
+                    val bad = listOf("lyria", "imagen", "flux", "audio", "tts", "whisper", "embed", "video", "music")
+                    val slow = listOf("thinking", "reasoning", "r1", "qwq", "omni")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val m = arr.optJSONObject(i) ?: continue
+                            val id = m.optString("id")
+                            val low = id.lowercase()
+                            if (!id.endsWith(":free") || bad.any { low.contains(it) } || slow.any { low.contains(it) }) {
+                                continue
+                            }
+                            val arch = m.optJSONObject("architecture")
+                            val outMods = arch?.optJSONArray("output_modalities")?.toString().orEmpty()
+                            if (outMods.isNotEmpty() && !outMods.contains("text")) continue
+                            val inMods = arch?.optJSONArray("input_modalities")?.toString().orEmpty()
+                            val modality = arch?.optString("modality").orEmpty().lowercase()
+                            if (inMods.contains("image") || modality.contains("image")) {
+                                visList.add(id)
+                            }
+                            textList.add(id)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val tPrefs = listOf("gpt-oss", "qwen", "llama", "gemma", "mistral")
+        val vPrefs = listOf("qwen", "gemma", "gemini", "llama", "pixtral")
+        textList.sortBy { id ->
+            val low = id.lowercase()
+            val idx = tPrefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) tPrefs.size else idx
+        }
+        visList.sortBy { id ->
+            val low = id.lowercase()
+            val idx = vPrefs.indexOfFirst { low.contains(it) }
+            if (idx == -1) vPrefs.size else idx
+        }
+        cachedOrTextModels = (textList.take(4) + "openrouter/free").distinct().ifEmpty { FALLBACK_OR_TEXT }
+        cachedOrVisionModels = (visList.take(4) + "openrouter/free").distinct().ifEmpty { FALLBACK_OR_VISION }
+    }
+
+    fun routeGoal(ctx: Context, goal: String, onStatus: (String) -> Unit): AiReply {
+        val prompt = """
+Parse this Android command (Bangla/Banglish/English) into ONE JSON pipeline. Return ONLY valid JSON.
+Command: $goal
+
+Choose the best pipeline:
+1. YouTube video search + send to someone on WhatsApp:
+{"pipeline":"yt_to_whatsapp","query":"MrBeast","index":3,"contact":"Suman","contact_alt":"সুমন","message":""}
+2. Search & play a specific YouTube video:
+{"pipeline":"yt_play","query":"Lalan song","index":1}
+3. Send a WhatsApp text message to a person:
+{"pipeline":"whatsapp_msg","contact":"Suman","contact_alt":"সুমন","message":"kemon acho"}
+4. Search a topic inside Facebook, FB Lite, Instagram, YouTube, Play Store, or Google:
+{"pipeline":"app_search","app":"facebook","query":"topic"}
+5. Just open an app:
+{"pipeline":"open_app","app":"whatsapp"}
+6. Play Store app search:
+{"pipeline":"playstore_search","query":"CapCut"}
+7. Google web search:
+{"pipeline":"web_search","query":"weather"}
+8. Call / dial someone:
+{"pipeline":"dial","contact":"Suman","contact_alt":"সুমন","phone":""}
+9. Set alarm:
+{"pipeline":"alarm","hour":7,"minute":30,"label":"Study"}
+10. Any other complex UI task (posting, commenting, liking, settings toggle, multi-step inside app):
+{"pipeline":"ui_agent","clean_goal":"clear English goal"}
+
+Notes:
+- Always provide BOTH "contact" and "contact_alt" (if user wrote Bangla name like "সুমন", put "Suman" in contact_alt; if English "Suman", put "সুমন" in contact_alt).
+- "index" is 1-based video number (e.g. "3 number video" -> 3, default 1).
+        """.trimIndent()
+        return callTextPool(ctx, prompt, maxTokens = 260, requireKey = "pipeline", onStatus = onStatus)
+    }
+
+    fun decideUiStep(
+        ctx: Context,
+        goal: String,
+        memory: String,
+        lastFeedback: String,
+        history: List<String>,
+        uiLines: List<String>,
+        pkg: String,
+        allowVision: Boolean,
+        onStatus: (String) -> Unit
+    ): AiReply {
+        val uiBlock = uiLines.joinToString("\n")
+        val fb = if (lastFeedback.isNotBlank()) "\nLAST: $lastFeedback" else ""
+        val vis = if (allowVision) "Use need_vision ONLY if target icon is missing." else "No need_vision."
+
+        val prompt = """
+Android UI Agent. Pick 1 next action. Return ONLY JSON.
+GOAL: $goal
+APP: $pkg | MEMO: ${memory.ifBlank { "start" }}$fb
+RECENT: ${history.takeLast(4).joinToString(" -> ").ifBlank { "none" }}
+UI (B=Btn, IN=Input, T=Text, @x,y=pos%):
+$uiBlock
+
+Rules: Enter never sends messages (tap Send button next). Use submit:true only for search boxes. NEVER paste/type/send the same message twice—once Send is tapped, return done immediately! $vis
+Actions:
+{"memory":"short note","action":"tap_id","id":12,"reason":"5 words"}
+{"memory":"...","action":"tap_and_type","id":5,"text":"abc","submit":true,"reason":"..."}
+{"memory":"...","action":"tap_and_paste","id":9,"reason":"..."}
+{"memory":"...","action":"open_app","app":"facebook","reason":"..."}
+{"memory":"...","action":"scroll_down","reason":"..."}
+{"memory":"...","action":"scroll_up","reason":"..."}
+{"memory":"...","action":"back","reason":"..."}
+{"memory":"...","action":"wait","seconds":2,"reason":"..."}
+{"memory":"...","action":"need_vision","reason":"..."}
+{"memory":"done","action":"done","reason":"..."}
+        """.trimIndent()
+        return callTextPool(ctx, prompt, maxTokens = 260, requireKey = "action", onStatus = onStatus)
+    }
+
+    fun decideVisionAction(
+        ctx: Context,
+        goal: String,
+        memory: String,
+        history: List<String>,
+        jpegB64: String,
+        onStatus: (String) -> Unit
+    ): AiReply? {
+        val prompt = """
+Android Vision Agent. Pick 1 next action from screenshot. Return ONLY JSON (x,y 0-1000):
+GOAL: $goal | MEMO: $memory | RECENT: ${history.takeLast(4).joinToString(" -> ")}
+{"memory":"...","action":"tap","x":500,"y":500,"reason":"..."}
+{"memory":"...","action":"type","text":"...","submit":false,"reason":"..."}
+{"memory":"...","action":"scroll_down","reason":"..."}
+{"memory":"...","action":"back","reason":"..."}
+{"memory":"done","action":"done","reason":"..."}
+        """.trimIndent()
+
+        val gemKeys = ConfigStore.getGeminiKeys(ctx)
+        if (gemKeys.isNotEmpty()) {
+            val models = getGeminiModels(gemKeys[0])
+            val startIdx = Math.floorMod(gemCursor.getAndIncrement(), gemKeys.size)
+            for (offset in gemKeys.indices) {
+                val ki = (startIdx + offset) % gemKeys.size
+                val key = gemKeys[ki]
+                if (isOnCooldown("gem_key:$ki")) continue
+                for (model in models) {
+                    val mTag = "gem:$ki:$model"
+                    if (deadModels.contains("gem:$model") || isOnCooldown(mTag)) continue
+                    try {
+                        onStatus("Vision: Gem#${ki + 1}...")
+                        val obj = callGemini(key, model, prompt, jpegB64, "action")
+                        return AiReply(obj, "GemVis#${ki + 1}:$model")
+                    } catch (e: Exception) {
+                        handleFailure("gem", ki, model, e.message.orEmpty())
+                    }
+                }
+            }
+        }
+
+        val orKeys = ConfigStore.getOrKeys(ctx)
+        if (orKeys.isNotEmpty()) {
+            ensureOpenRouterModels()
+            val models = cachedOrVisionModels ?: FALLBACK_OR_VISION
+            val startIdx = Math.floorMod(orCursor.getAndIncrement(), orKeys.size)
+            for (offset in orKeys.indices) {
+                val ki = (startIdx + offset) % orKeys.size
+                val key = orKeys[ki]
+                if (isOnCooldown("or_key:$ki")) continue
+                for (model in models) {
+                    val mTag = "orv:$ki:$model"
+                    if (deadModels.contains("orv:$model") || isOnCooldown(mTag)) continue
+                    try {
+                        onStatus("Vision: OR#${ki + 1}...")
+                        val contentArr = JSONArray().apply {
+                            put(JSONObject().put("type", "text").put("text", prompt))
+                            put(
+                                JSONObject().put("type", "image_url").put(
+                                    "image_url",
+                                    JSONObject().put("url", "data:image/jpeg;base64,$jpegB64")
+                                )
+                            )
+                        }
+                        val messages = JSONArray().put(JSONObject().put("role", "user").put("content", contentArr))
+                        val obj = callOpenAiCompat(
+                            url = "https://openrouter.ai/api/v1/chat/completions",
+                            key = key,
+                            model = model,
+                            messages = messages,
+                            maxTokens = 260,
+                            requireKey = "action",
+                            isOpenRouter = true
+                        )
+                        return AiReply(obj, "ORVis#${ki + 1}:${model.substringAfterLast('/')}")
+                    } catch (e: Exception) {
+                        handleFailure("orv", ki, model, e.message.orEmpty())
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun callTextPool(
+        ctx: Context,
+        prompt: String,
+        maxTokens: Int,
+        requireKey: String,
+        onStatus: (String) -> Unit
+    ): AiReply {
+        val smartFirst = ConfigStore.isSmartFirst(ctx)
+        val order = if (smartFirst) listOf("gemini", "groq", "openrouter") else listOf("groq", "gemini", "openrouter")
+        var lastErr = "No API keys configured"
+        val messages = JSONArray().put(JSONObject().put("role", "user").put("content", prompt))
+
+        for (provider in order) {
+            when (provider) {
+                "gemini" -> {
+                    val gemKeys = ConfigStore.getGeminiKeys(ctx)
+                    if (gemKeys.isNotEmpty()) {
+                        val models = getGeminiModels(gemKeys[0])
+                        val startIdx = Math.floorMod(gemCursor.getAndIncrement(), gemKeys.size)
+                        for (offset in gemKeys.indices) {
+                            val ki = (startIdx + offset) % gemKeys.size
+                            val key = gemKeys[ki]
+                            if (isOnCooldown("gem_key:$ki")) continue
+                            for (model in models) {
+                                val mTag = "gem:$ki:$model"
+                                if (deadModels.contains("gem:$model") || isOnCooldown(mTag)) continue
+                                try {
+                                    onStatus("AI: Gem#${ki + 1}...")
+                                    val obj = callGemini(key, model, prompt, null, requireKey)
+                                    return AiReply(obj, "Gem#${ki + 1}:$model")
+                                } catch (e: Exception) {
+                                    val msg = e.message.orEmpty()
+                                    lastErr = "Gem#${ki + 1}($model): $msg"
+                                    handleFailure("gem", ki, model, msg)
+                                    if (msg.contains("HTTP 401") || msg.contains("HTTP 403")) break
+                                }
+                            }
+                        }
+                    }
+                }
+                "groq" -> {
+                    val groqKeys = ConfigStore.getGroqKeys(ctx)
+                    if (groqKeys.isNotEmpty()) {
+                        val models = getGroqModels(groqKeys[0])
+                        val startIdx = Math.floorMod(groqCursor.getAndIncrement(), groqKeys.size)
+                        for (offset in groqKeys.indices) {
+                            val ki = (startIdx + offset) % groqKeys.size
+                            val key = groqKeys[ki]
+                            if (isOnCooldown("groq_key:$ki")) continue
+                            for (model in models) {
+                                val mTag = "groq:$ki:$model"
+                                if (deadModels.contains("groq:$model") || isOnCooldown(mTag)) continue
+                                try {
+                                    onStatus("AI: Groq#${ki + 1}...")
+                                    val obj = callOpenAiCompat(
+                                        url = "https://api.groq.com/openai/v1/chat/completions",
+                                        key = key,
+                                        model = model,
+                                        messages = messages,
+                                        maxTokens = maxTokens,
+                                        requireKey = requireKey,
+                                        isOpenRouter = false
+                                    )
+                                    return AiReply(obj, "Groq#${ki + 1}:${model.substringAfterLast('/').take(14)}")
+                                } catch (e: Exception) {
+                                    val msg = e.message.orEmpty()
+                                    lastErr = "Groq#${ki + 1}($model): $msg"
+                                    handleFailure("groq", ki, model, msg)
+                                    if (msg.contains("HTTP 401")) break
+                                }
+                            }
+                        }
+                    }
+                }
+                "openrouter" -> {
+                    val orKeys = ConfigStore.getOrKeys(ctx)
+                    if (orKeys.isNotEmpty()) {
+                        ensureOpenRouterModels()
+                        val models = cachedOrTextModels ?: FALLBACK_OR_TEXT
+                        val startIdx = Math.floorMod(orCursor.getAndIncrement(), orKeys.size)
+                        for (offset in orKeys.indices) {
+                            val ki = (startIdx + offset) % orKeys.size
+                            val key = orKeys[ki]
+                            if (isOnCooldown("or_key:$ki")) continue
+                            for (model in models) {
+                                val mTag = "or:$ki:$model"
+                                if (deadModels.contains("or:$model") || isOnCooldown(mTag)) continue
+                                try {
+                                    onStatus("AI: OR#${ki + 1}...")
+                                    val obj = callOpenAiCompat(
+                                        url = "https://openrouter.ai/api/v1/chat/completions",
+                                        key = key,
+                                        model = model,
+                                        messages = messages,
+                                        maxTokens = maxTokens,
+                                        requireKey = requireKey,
+                                        isOpenRouter = true
+                                    )
+                                    return AiReply(obj, "OR#${ki + 1}:${model.substringAfterLast('/').take(14)}")
+                                } catch (e: Exception) {
+                                    val msg = e.message.orEmpty()
+                                    lastErr = "OR#${ki + 1}($model): $msg"
+                                    handleFailure("or", ki, model, msg)
+                                    if (msg.contains("HTTP 401")) break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        throw RuntimeException("All providers busy/failed ($lastErr)")
+    }
+
+    private fun handleFailure(prov: String, keyIdx: Int, model: String, msg: String) {
+        val mTag = "$prov:$keyIdx:$model"
+        when {
+            msg.contains("HTTP 404") -> {
+                deadModels.add("$prov:$model")
+            }
+            msg.contains("HTTP 401") || msg.contains("HTTP 403") -> {
+                setCooldown("${prov}_key:$keyIdx", 600L)
+            }
+            msg.contains("HTTP 429") || msg.contains("HTTP 503") || msg.contains("HTTP 500") -> {
+                setCooldown(mTag, 65L)
+            }
+            msg.contains("HTTP 400") -> {
+                setCooldown(mTag, 180L)
+            }
+        }
+        ConfigStore.log("Skip $prov#${keyIdx + 1}($model): $msg")
+    }
+
+    private fun callOpenAiCompat(
+        url: String,
+        key: String,
+        model: String,
+        messages: JSONArray,
+        maxTokens: Int,
+        requireKey: String,
+        isOpenRouter: Boolean
+    ): JSONObject {
+        val bodyJson = JSONObject()
+            .put("model", model)
+            .put("temperature", 0.1)
+            .put("max_tokens", maxTokens)
+            .put("messages", messages)
+
+        val rb = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $key")
+            .header("Content-Type", "application/json")
+            .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+
+        if (isOpenRouter) {
+            rb.header("HTTP-Referer", "https://hym-ai.local")
+            rb.header("X-Title", "HYM-AI-Android")
+        }
+
+        client.newCall(rb.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw RuntimeException("HTTP ${resp.code}")
+            }
+            val root = JSONObject(raw)
+            if (root.has("error")) {
+                throw RuntimeException(root.optJSONObject("error")?.optString("message") ?: "API error")
+            }
+            val msgObj = root.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
+            val content = msgObj.optString("content", "").ifBlank { msgObj.optString("reasoning", "") }
+            return extractJson(content, requireKey)
+        }
+    }
+
+    private fun callGemini(
+        key: String,
+        model: String,
+        prompt: String,
+        jpegB64: String?,
+        requireKey: String
+    ): JSONObject {
+        val tryDisableThinking = model.contains("flash") &&
+            (model.contains("2.5") || model.contains("3.")) &&
+            !noThinkingConfigModels.contains(model)
+
+        try {
+            return executeGeminiHttp(key, model, prompt, jpegB64, requireKey, tryDisableThinking)
+        } catch (e: Exception) {
+            if (tryDisableThinking && e.message.orEmpty().contains("HTTP 400")) {
+                noThinkingConfigModels.add(model)
+                return executeGeminiHttp(key, model, prompt, jpegB64, requireKey, false)
+            }
+            throw e
+        }
+    }
+
+    private fun executeGeminiHttp(
+        key: String,
+        model: String,
+        prompt: String,
+        jpegB64: String?,
+        requireKey: String,
+        disableThinking: Boolean
+    ): JSONObject {
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
+        if (jpegB64 != null) {
+            parts.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject().put("mime_type", "image/jpeg").put("data", jpegB64)
+                )
+            )
+        }
+
+        val genCfg = JSONObject()
+            .put("temperature", 0.1)
+            .put("maxOutputTokens", 320)
+
+        if (model.startsWith("gemini-")) {
+            genCfg.put("responseMimeType", "application/json")
+        }
+        if (disableThinking) {
+            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
+
+        val bodyJson = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            .put("generationConfig", genCfg)
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
+        val req = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw RuntimeException("HTTP ${resp.code}")
+            }
+            val root = JSONObject(raw)
+            val txt = root.getJSONArray("candidates")
+                .getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+            return extractJson(txt, requireKey)
+        }
+    }
+
+    private fun extractJson(raw: String, requireKey: String): JSONObject {
+        val noThink = raw.replace(Regex("<think>[\\s\\S]*?</think>"), "")
+        val cleaned = noThink.replace(Regex("```(?:json)?|```"), "").trim()
+
+        val candidates = ArrayList<String>()
+        var depth = 0
+        var start = -1
+        var inStr = false
+        var esc = false
+        for (i in cleaned.indices) {
+            val ch = cleaned[i]
+            if (inStr) {
+                if (esc) {
+                    esc = false
+                } else if (ch == '\\') {
+                    esc = true
+                } else if (ch == '"') {
+                    inStr = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inStr = true
+                    '{' -> {
+                        if (depth == 0) start = i
+                        depth++
+                    }
+                    '}' -> {
+                        if (depth > 0) {
+                            depth--
+                            if (depth == 0 && start != -1) {
+                                candidates.add(cleaned.substring(start, i + 1))
+                                start = -1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (cand in candidates.asReversed()) {
+            try {
+                val obj = JSONObject(cand)
+                if (obj.has(requireKey)) return obj
+            } catch (_: Exception) {
+            }
+        }
+        throw RuntimeException("No valid JSON ($requireKey)")
+    }
+}

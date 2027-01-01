@@ -1,0 +1,80 @@
+name: Build & Deploy HYM AI
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Decode Fixed Signing Key
+        env:
+          HYM_KEYSTORE_B64: ${{ secrets.HYM_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$HYM_KEYSTORE_B64" ]; then
+            echo "$HYM_KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > hym-signing-key.jks
+            echo "Fixed signing key decoded successfully."
+          else
+            echo "WARNING: HYM_KEYSTORE_B64 secret is empty! Building with default debug key."
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build Signed APK
+        env:
+          HYM_KS_PASS: ${{ secrets.HYM_KS_PASS }}
+        run: gradle assembleDebug --no-daemon
+
+      - name: Prepare Release APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk HYM-AI.apk
+          ls -lh HYM-AI.apk
+
+      - name: Publish GitHub Release (For In-App OTA Updater)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v2.2.0-b${{ github.run_number }}"
+          gh release create "$TAG" HYM-AI.apk \
+            --title "HYM AI $TAG" \
+            --notes "Automated build #${{ github.run_number }} (${{ github.sha }})" \
+            --latest || echo "Release step skipped"
+
+      - name: Send APK to Telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            CAPTION="HYM AI v2.2.0 (Build #${{ github.run_number }}) Ready! Tap to Update."
+            curl -s -F "chat_id=$TG_CHAT_ID" \
+                 -F "document=@HYM-AI.apk" \
+                 -F "caption=$CAPTION" \
+                 "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" > /dev/null
+            echo "Sent APK to Telegram."
+          else
+            echo "Telegram secrets not set; skipping Telegram push."
+          fi
+
+      - name: Upload Backup Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HYM-AI-v2.2-b${{ github.run_number }}
+          path: HYM-AI.apk

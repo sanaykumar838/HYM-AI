@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HYM AI</string>
+    <string name="service_name">HYM AI Engine</string>
+    <string name="accessibility_desc">Allows HYM AI to read on-screen controls, type text directly, and perform taps or swipes for your automated tasks.</string>
+</resources>
