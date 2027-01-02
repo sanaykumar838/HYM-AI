@@ -3,6 +3,7 @@ package com.hym.ai
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 data class ChatMessage(
     val id: Long,
@@ -11,14 +12,24 @@ data class ChatMessage(
     val meta: String = "✦ HYM AI",
     val planSteps: String = "",
     val planRouteJson: String = "",
-    val planState: String = "none", // none | pending | approved | cancelled | done | failed
-    val isSensitive: Boolean = false
+    val planState: String = "none",
+    val isSensitive: Boolean = false,
+    val imagePath: String = ""
+)
+
+data class ChatSession(
+    val id: String,
+    val title: String,
+    val updatedAt: Long,
+    val messages: MutableList<ChatMessage>
 )
 
 object MemoryStore {
     private const val PREFS = "hym_ai_memory_v3"
     private const val K_FACTS = "nickname_facts"
     private const val K_CHAT = "chat_history"
+    private const val K_SESSIONS = "chat_sessions_v1"
+    private const val K_ACTIVE_SESSION = "active_session_id"
 
     fun getFacts(ctx: Context): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
@@ -75,35 +86,108 @@ object MemoryStore {
         return facts.entries.take(15).joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    fun loadChat(ctx: Context): MutableList<ChatMessage> {
-        val list = ArrayList<ChatMessage>()
-        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(K_CHAT, "[]") ?: "[]"
-        try {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                list.add(
-                    ChatMessage(
-                        id = o.optLong("id", System.currentTimeMillis() + i),
-                        isUser = o.optBoolean("isUser", false),
-                        text = o.optString("text", ""),
-                        meta = o.optString("meta", "✦ HYM AI"),
-                        planSteps = o.optString("planSteps", ""),
-                        planRouteJson = o.optString("planRouteJson", ""),
-                        planState = o.optString("planState", "none"),
-                        isSensitive = o.optBoolean("isSensitive", false)
-                    )
-                )
+    fun loadSessions(ctx: Context): MutableList<ChatSession> {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val raw = prefs.getString(K_SESSIONS, null)
+        val list = ArrayList<ChatSession>()
+
+        if (raw != null) {
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").ifBlank { "s_${System.currentTimeMillis()}_$i" }
+                    val title = o.optString("title").ifBlank { "New Chat" }
+                    val updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
+                    val msgs = parseMessagesArray(o.optJSONArray("messages"))
+                    list.add(ChatSession(id, title, updatedAt, msgs))
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+        } else {
+            // Migrate legacy single chat history cleanly
+            val legacy = loadLegacyChat(ctx)
+            if (legacy.isNotEmpty()) {
+                val firstUser = legacy.firstOrNull { it.isUser }?.text?.take(34) ?: "Previous Chat"
+                list.add(ChatSession("s_migrated", firstUser, System.currentTimeMillis(), legacy))
+                saveSessions(ctx, list)
+            }
         }
         return list
     }
 
-    fun saveChat(ctx: Context, messages: List<ChatMessage>) {
-        val trimmed = if (messages.size > 40) messages.takeLast(40) else messages
+    fun saveSessions(ctx: Context, sessions: List<ChatSession>) {
+        val trimmedSessions = sessions.sortedByDescending { it.updatedAt }.take(25)
         val arr = JSONArray()
-        for (m in trimmed) {
+        for (s in trimmedSessions) {
+            val msgsTrimmed = if (s.messages.size > 50) s.messages.takeLast(50) else s.messages
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("title", s.title)
+                    .put("updatedAt", s.updatedAt)
+                    .put("messages", serializeMessages(msgsTrimmed))
+            )
+        }
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(K_SESSIONS, arr.toString())
+            .apply()
+    }
+
+    fun getActiveSessionId(ctx: Context): String {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(K_ACTIVE_SESSION, "") ?: ""
+    }
+
+    fun setActiveSessionId(ctx: Context, sessionId: String) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(K_ACTIVE_SESSION, sessionId)
+            .apply()
+    }
+
+    fun deleteImageFiles(paths: List<String>) {
+        for (p in paths) {
+            if (p.isNotBlank()) {
+                try { File(p).delete() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun loadLegacyChat(ctx: Context): MutableList<ChatMessage> {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(K_CHAT, "[]") ?: "[]"
+        return try {
+            parseMessagesArray(JSONArray(raw))
+        } catch (_: Exception) {
+            ArrayList()
+        }
+    }
+
+    private fun parseMessagesArray(arr: JSONArray?): MutableList<ChatMessage> {
+        val list = ArrayList<ChatMessage>()
+        if (arr == null) return list
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            list.add(
+                ChatMessage(
+                    id = o.optLong("id", System.currentTimeMillis() + i),
+                    isUser = o.optBoolean("isUser", false),
+                    text = o.optString("text", ""),
+                    meta = o.optString("meta", "✦ HYM AI"),
+                    planSteps = o.optString("planSteps", ""),
+                    planRouteJson = o.optString("planRouteJson", ""),
+                    planState = o.optString("planState", "none"),
+                    isSensitive = o.optBoolean("isSensitive", false),
+                    imagePath = o.optString("imagePath", "")
+                )
+            )
+        }
+        return list
+    }
+
+    private fun serializeMessages(messages: List<ChatMessage>): JSONArray {
+        val arr = JSONArray()
+        for (m in messages) {
             arr.put(
                 JSONObject()
                     .put("id", m.id)
@@ -114,12 +198,9 @@ object MemoryStore {
                     .put("planRouteJson", m.planRouteJson)
                     .put("planState", m.planState)
                     .put("isSensitive", m.isSensitive)
+                    .put("imagePath", m.imagePath)
             )
         }
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(K_CHAT, arr.toString()).apply()
-    }
-
-    fun clearChat(ctx: Context) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(K_CHAT).apply()
+        return arr
     }
 }

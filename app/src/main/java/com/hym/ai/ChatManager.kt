@@ -3,8 +3,10 @@ package com.hym.ai
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -12,10 +14,20 @@ import org.json.JSONObject
 object ChatManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val messages = ArrayList<ChatMessage>()
+
+    private val sessions = ArrayList<ChatSession>()
+    private var activeSessionId: String = ""
     private var loaded = false
 
+    @Volatile
+    private var activeChatJob: Job? = null
+
+    @Volatile
+    private var activeThinkingId: Long = -1L
+
     private var chatListener: ((List<ChatMessage>) -> Unit)? = null
+    private var sessionsListener: ((List<ChatSession>, String) -> Unit)? = null
+    private var generatingListener: ((Boolean) -> Unit)? = null
     private var sheetReplyListener: ((reply: String, pendingPlanMsg: ChatMessage?) -> Unit)? = null
 
     private val SENSITIVE_PIPELINES = setOf("yt_to_whatsapp", "whatsapp_msg", "dial")
@@ -28,30 +40,71 @@ object ChatManager {
         "কি লেখা", "কী লেখা", "read screen", "পড়ো", "পড়ো", "এটা কি", "এটা কী"
     )
 
+    val isGenerating: Boolean
+        get() = activeChatJob?.isActive == true
+
+    private fun welcomeMessage(): ChatMessage = ChatMessage(
+        id = System.currentTimeMillis(),
+        isUser = false,
+        text = "হাই! আমি HYM AI v3.2 ✦\nযেকোনো প্রশ্ন, ছবি বিশ্লেষণ বা ফোনের কাজ—সব এক জায়গায়। ☰ থেকে আগের চ্যাট দেখতে বা নতুন চ্যাট খুলতে পারো।"
+    )
+
     @Synchronized
-    fun ensureLoaded(ctx: Context): List<ChatMessage> {
-        if (!loaded) {
-            messages.clear()
-            messages.addAll(MemoryStore.loadChat(ctx))
-            if (messages.isEmpty()) {
-                messages.add(
-                    ChatMessage(
-                        id = System.currentTimeMillis(),
-                        isUser = false,
-                        text = "হাই! আমি HYM AI v3.0 ✦\nযেকোনো কথা বলো বা কাজ দাও—সেনসিটিভ কাজ হলে আমি আগে সুন্দর করে প্ল্যান সাজিয়ে তোমার পারমিশন নেবো, তারপর কাজ করবো।"
-                    )
-                )
-            }
-            loaded = true
+    private fun ensureLoaded(ctx: Context) {
+        if (loaded) return
+        sessions.clear()
+        sessions.addAll(MemoryStore.loadSessions(ctx))
+        if (sessions.isEmpty()) {
+            val fresh = ChatSession(
+                id = "s_${System.currentTimeMillis()}",
+                title = "New Chat",
+                updatedAt = System.currentTimeMillis(),
+                messages = mutableListOf(welcomeMessage())
+            )
+            sessions.add(fresh)
+            activeSessionId = fresh.id
+            MemoryStore.setActiveSessionId(ctx, activeSessionId)
+            MemoryStore.saveSessions(ctx, sessions)
+        } else {
+            val savedId = MemoryStore.getActiveSessionId(ctx)
+            activeSessionId = if (sessions.any { it.id == savedId }) savedId else sessions.first().id
         }
-        return messages.toList()
+        loaded = true
     }
 
-    fun setChatListener(ctx: Context, listener: ((List<ChatMessage>) -> Unit)?) {
-        chatListener = listener
-        if (listener != null) {
-            val snap = ensureLoaded(ctx)
-            mainHandler.post { listener.invoke(snap) }
+    @Synchronized
+    private fun currentSession(ctx: Context): ChatSession {
+        ensureLoaded(ctx)
+        return sessions.firstOrNull { it.id == activeSessionId } ?: sessions.first().also {
+            activeSessionId = it.id
+        }
+    }
+
+    @Synchronized
+    fun getActiveTitle(ctx: Context): String = currentSession(ctx).title
+
+    fun setListeners(
+        ctx: Context,
+        onMessages: ((List<ChatMessage>) -> Unit)?,
+        onSessions: ((List<ChatSession>, String) -> Unit)?,
+        onGenerating: ((Boolean) -> Unit)?
+    ) {
+        chatListener = onMessages
+        sessionsListener = onSessions
+        generatingListener = onGenerating
+        if (onMessages != null || onSessions != null) {
+            synchronized(this) {
+                ensureLoaded(ctx)
+                val msgs = currentSession(ctx).messages.toList()
+                val sessList = sessions.sortedByDescending { it.updatedAt }
+                val actId = activeSessionId
+                val gen = isGenerating
+                mainHandler.post {
+                    onMessages?.invoke(msgs)
+                    onSessions?.invoke(sessList, actId)
+                    onGenerating?.invoke(gen)
+                }
+            }
         }
     }
 
@@ -60,78 +113,258 @@ object ChatManager {
     }
 
     @Synchronized
-    private fun pushAndNotify(ctx: Context, msg: ChatMessage) {
+    private fun persistAndNotify(ctx: Context) {
+        val cur = currentSession(ctx)
+        val msgs = cur.messages.toList()
+        val sessList = sessions.sortedByDescending { it.updatedAt }
+        val actId = activeSessionId
+        MemoryStore.saveSessions(ctx, sessions)
+        mainHandler.post {
+            chatListener?.invoke(msgs)
+            sessionsListener?.invoke(sessList, actId)
+        }
+    }
+
+    private fun notifyGenerating(state: Boolean) {
+        mainHandler.post { generatingListener?.invoke(state) }
+    }
+
+    @Synchronized
+    fun createNewChat(ctx: Context): ChatSession {
         ensureLoaded(ctx)
-        messages.add(msg)
-        while (messages.size > 40) messages.removeAt(0)
-        MemoryStore.saveChat(ctx, messages)
-        val snap = messages.toList()
-        mainHandler.post { chatListener?.invoke(snap) }
+        stopGeneration(ctx, silent = true)
+        val fresh = ChatSession(
+            id = "s_${System.currentTimeMillis()}",
+            title = "New Chat",
+            updatedAt = System.currentTimeMillis(),
+            messages = mutableListOf(welcomeMessage())
+        )
+        sessions.add(0, fresh)
+        activeSessionId = fresh.id
+        MemoryStore.setActiveSessionId(ctx, activeSessionId)
+        persistAndNotify(ctx)
+        return fresh
+    }
+
+    @Synchronized
+    fun switchSession(ctx: Context, sessionId: String) {
+        ensureLoaded(ctx)
+        if (sessions.none { it.id == sessionId }) return
+        stopGeneration(ctx, silent = true)
+        activeSessionId = sessionId
+        MemoryStore.setActiveSessionId(ctx, activeSessionId)
+        persistAndNotify(ctx)
+    }
+
+    @Synchronized
+    fun renameSession(ctx: Context, sessionId: String, newTitle: String) {
+        ensureLoaded(ctx)
+        val clean = newTitle.trim().take(42)
+        if (clean.isEmpty()) return
+        val idx = sessions.indexOfFirst { it.id == sessionId }
+        if (idx != -1) {
+            sessions[idx] = sessions[idx].copy(title = clean)
+            persistAndNotify(ctx)
+        }
+    }
+
+    @Synchronized
+    fun deleteSession(ctx: Context, sessionId: String) {
+        ensureLoaded(ctx)
+        val target = sessions.firstOrNull { it.id == sessionId } ?: return
+        if (sessionId == activeSessionId) stopGeneration(ctx, silent = true)
+        val imgs = target.messages.map { it.imagePath }.filter { it.isNotBlank() }
+        MemoryStore.deleteImageFiles(imgs)
+        sessions.removeAll { it.id == sessionId }
+
+        if (sessions.isEmpty()) {
+            val fresh = ChatSession(
+                id = "s_${System.currentTimeMillis()}",
+                title = "New Chat",
+                updatedAt = System.currentTimeMillis(),
+                messages = mutableListOf(welcomeMessage())
+            )
+            sessions.add(fresh)
+            activeSessionId = fresh.id
+        } else if (sessionId == activeSessionId) {
+            activeSessionId = sessions.maxByOrNull { it.updatedAt }?.id ?: sessions.first().id
+        }
+        MemoryStore.setActiveSessionId(ctx, activeSessionId)
+        persistAndNotify(ctx)
+    }
+
+    @Synchronized
+    fun clearAll(ctx: Context) {
+        ensureLoaded(ctx)
+        stopGeneration(ctx, silent = true)
+        val cur = currentSession(ctx)
+        val imgs = cur.messages.map { it.imagePath }.filter { it.isNotBlank() }
+        MemoryStore.deleteImageFiles(imgs)
+        cur.messages.clear()
+        cur.messages.add(welcomeMessage())
+        val idx = sessions.indexOfFirst { it.id == cur.id }
+        if (idx != -1) {
+            sessions[idx] = cur.copy(title = "New Chat", updatedAt = System.currentTimeMillis())
+        }
+        persistAndNotify(ctx)
+    }
+
+    fun stopGeneration(ctx: Context, silent: Boolean = false) {
+        val job = activeChatJob
+        activeChatJob = null
+        job?.cancel()
+        notifyGenerating(false)
+        val tid = activeThinkingId
+        activeThinkingId = -1L
+        if (!silent && tid != -1L) {
+            replaceThinking(ctx, tid, "⏹ জেনারেশন থামানো হয়েছে।", "✦ STOPPED")
+        }
     }
 
     @Synchronized
     fun updatePlanState(ctx: Context, msgId: Long, newState: String) {
         ensureLoaded(ctx)
-        val idx = messages.indexOfFirst { it.id == msgId }
-        if (idx != -1) {
-            messages[idx] = messages[idx].copy(planState = newState)
-            MemoryStore.saveChat(ctx, messages)
-            val snap = messages.toList()
-            mainHandler.post { chatListener?.invoke(snap) }
+        for (s in sessions) {
+            val idx = s.messages.indexOfFirst { it.id == msgId }
+            if (idx != -1) {
+                s.messages[idx] = s.messages[idx].copy(planState = newState)
+                persistAndNotify(ctx)
+                return
+            }
         }
     }
 
-    @Synchronized
-    fun clearAll(ctx: Context) {
-        messages.clear()
-        MemoryStore.clearChat(ctx)
-        loaded = false
-        val fresh = ensureLoaded(ctx)
-        mainHandler.post { chatListener?.invoke(fresh) }
+    fun postSystemReport(ctx: Context, text: String) {
+        synchronized(this) {
+            val cur = currentSession(ctx)
+            cur.messages.add(
+                ChatMessage(
+                    id = System.currentTimeMillis(),
+                    isUser = false,
+                    text = text,
+                    meta = "✦ HYM REPORT"
+                )
+            )
+            trimSession(cur)
+            persistAndNotify(ctx)
+        }
+        mainHandler.post { sheetReplyListener?.invoke(text, null) }
     }
 
-    fun postSystemReport(ctx: Context, text: String) {
-        pushAndNotify(
-            ctx,
-            ChatMessage(
-                id = System.currentTimeMillis(),
-                isUser = false,
-                text = text,
-                meta = "✦ HYM REPORT"
-            )
-        )
-        mainHandler.post { sheetReplyListener?.invoke(text, null) }
+    fun editAndResend(
+        ctx: Context,
+        userMsg: ChatMessage,
+        newText: String,
+        onRequireBackground: () -> Unit = {}
+    ) {
+        val clean = newText.trim()
+        if (clean.isEmpty()) return
+        stopGeneration(ctx, silent = true)
+        synchronized(this) {
+            val cur = currentSession(ctx)
+            val idx = cur.messages.indexOfFirst { it.id == userMsg.id }
+            if (idx == -1) return
+            while (cur.messages.size > idx) {
+                cur.messages.removeAt(cur.messages.lastIndex)
+            }
+            persistAndNotify(ctx)
+        }
+        sendUserMessage(ctx, clean, fromOverlay = false, imagePath = userMsg.imagePath, onRequireBackground = onRequireBackground)
+    }
+
+    fun regenerateReply(
+        ctx: Context,
+        aiMsg: ChatMessage,
+        onRequireBackground: () -> Unit = {}
+    ) {
+        stopGeneration(ctx, silent = true)
+        var targetUser: ChatMessage? = null
+        synchronized(this) {
+            val cur = currentSession(ctx)
+            val aiIdx = cur.messages.indexOfFirst { it.id == aiMsg.id }
+            if (aiIdx <= 0) return
+            for (i in (aiIdx - 1) downTo 0) {
+                if (cur.messages[i].isUser) {
+                    targetUser = cur.messages[i]
+                    break
+                }
+            }
+            if (targetUser == null) return
+            while (cur.messages.size > aiIdx) {
+                cur.messages.removeAt(cur.messages.lastIndex)
+            }
+            persistAndNotify(ctx)
+        }
+        val u = targetUser ?: return
+        runAiForCurrentSession(ctx, u.text, u.imagePath, fromOverlay = false, onRequireBackground = onRequireBackground)
     }
 
     fun sendUserMessage(
         ctx: Context,
         rawText: String,
         fromOverlay: Boolean,
+        imagePath: String = "",
         onRequireBackground: () -> Unit = {}
     ) {
-        val text = rawText.trim()
+        val text = rawText.trim().ifBlank { if (imagePath.isNotBlank()) "এই ছবিটি বিশ্লেষণ করে বলো।" else "" }
         if (text.isEmpty()) return
 
-        ensureLoaded(ctx)
-        pushAndNotify(ctx, ChatMessage(id = System.currentTimeMillis(), isUser = true, text = text))
+        stopGeneration(ctx, silent = true)
+
+        synchronized(this) {
+            val cur = currentSession(ctx)
+            val isFirstRealMsg = cur.title == "New Chat" && cur.messages.none { it.isUser }
+            cur.messages.add(
+                ChatMessage(
+                    id = System.currentTimeMillis(),
+                    isUser = true,
+                    text = text,
+                    imagePath = imagePath
+                )
+            )
+            trimSession(cur)
+            val idx = sessions.indexOfFirst { it.id == cur.id }
+            if (idx != -1) {
+                val updatedTitle = if (isFirstRealMsg) text.replace("\n", " ").take(34) else cur.title
+                sessions[idx] = cur.copy(title = updatedTitle, updatedAt = System.currentTimeMillis())
+            }
+            persistAndNotify(ctx)
+        }
 
         if (!ConfigStore.hasAnyKey(ctx)) {
-            val warn = "আগে ⚙ Settings-এ গিয়ে অন্তত ১টা ফ্রি API Key সেভ করো।"
-            postSystemReport(ctx, warn)
+            postSystemReport(ctx, "আগে ⚙ Settings-এ গিয়ে অন্তত ১টা ফ্রি API Key সেভ করো।")
             return
         }
 
+        runAiForCurrentSession(ctx, text, imagePath, fromOverlay, onRequireBackground)
+    }
+
+    private fun runAiForCurrentSession(
+        ctx: Context,
+        text: String,
+        imagePath: String,
+        fromOverlay: Boolean,
+        onRequireBackground: () -> Unit
+    ) {
+        val targetSessionId: String
         val thinkingId = System.currentTimeMillis() + 1
-        pushAndNotify(ctx, ChatMessage(id = thinkingId, isUser = false, text = "ভাবছি..."))
+        synchronized(this) {
+            val cur = currentSession(ctx)
+            targetSessionId = cur.id
+            cur.messages.add(ChatMessage(id = thinkingId, isUser = false, text = "ভাবছি..."))
+            persistAndNotify(ctx)
+        }
+        activeThinkingId = thinkingId
+        notifyGenerating(true)
         if (fromOverlay) {
             mainHandler.post { sheetReplyListener?.invoke("ভাবছি...", null) }
         }
 
-        scope.launch {
+        activeChatJob = scope.launch {
             try {
-                val recentBlock = buildRecentChatContext()
+                val recentBlock = buildRecentChatContext(ctx, targetSessionId)
                 val facts = MemoryStore.formatFactsForPrompt(ctx)
-                val needsScreen = fromOverlay || SCREEN_WORDS.any { text.lowercase().contains(it) }
+                val needsScreen = imagePath.isBlank() && (fromOverlay || SCREEN_WORDS.any { text.lowercase().contains(it) })
                 val screenCtx = if (needsScreen) {
                     ScreenContextStore.captureLiveNow(HymAccessibilityService.instance)
                 } else {
@@ -139,16 +372,19 @@ object ChatManager {
                 }
 
                 if (screenCtx.startsWith("PRIVACY_SHIELD:")) {
-                    replaceThinking(ctx, thinkingId, "🛡️ Privacy Shield চালু আছে ($screenCtx)। পাসওয়ার্ড বা ব্যাংকিং স্ক্রিন পড়া নিরাপদ নয়।", null)
+                    replaceThinking(ctx, thinkingId, "🛡️ Privacy Shield চালু আছে ($screenCtx)। পাসওয়ার্ড বা ব্যাংকিং স্ক্রিন পড়া নিরাপদ নয়।", "✦ SHIELD")
                     return@launch
                 }
+
+                val imgB64 = if (imagePath.isNotBlank()) ChatImageHelper.encodeFileToBase64(imagePath) else null
 
                 val aiReply = AiClient.chatAndPlan(
                     ctx = ctx,
                     userText = text,
                     recentChat = recentBlock,
                     savedMemory = facts,
-                    screenContext = screenCtx
+                    screenContext = screenCtx,
+                    imageJpegB64 = imgB64
                 ) { st ->
                     if (fromOverlay) {
                         mainHandler.post { sheetReplyListener?.invoke(st, null) }
@@ -167,7 +403,7 @@ object ChatManager {
                             MemoryStore.saveFact(ctx, mk, mv)
                             ConfigStore.log("[MEMORY] Saved $mk = $mv")
                         }
-                        replaceThinking(ctx, thinkingId, "🧠 $replyText", null)
+                        replaceThinking(ctx, thinkingId, "🧠 $replyText", "✦ ${aiReply.engine}")
                     }
 
                     "plan" -> {
@@ -176,7 +412,6 @@ object ChatManager {
                             "Action: $pipeline (${json.optString("query").ifBlank { json.optString("clean_goal", text) }})"
                         }
 
-                        // HARD-CODED PERMISSION TIER LOCK (Never relies solely on AI!)
                         val hardSensitive = pipeline in SENSITIVE_PIPELINES ||
                             json.optBoolean("sensitive", false) ||
                             SENSITIVE_WORDS.any { text.lowercase().contains(it) }
@@ -198,7 +433,6 @@ object ChatManager {
                                 sheetReplyListener?.invoke("$replyText\n\n$summary", planMsg)
                             }
                         } else {
-                            // Safe action -> Execute immediately!
                             val svc = HymAccessibilityService.instance
                             if (svc == null) {
                                 val planMsg = ChatMessage(
@@ -237,8 +471,15 @@ object ChatManager {
                         replaceThinking(ctx, thinkingId, replyText, "✦ ${aiReply.engine}")
                     }
                 }
+            } catch (_: CancellationException) {
+                // Handled by stopGeneration
             } catch (e: Exception) {
                 replaceThinking(ctx, thinkingId, "⚠️ এরর: ${e.message?.take(120)}", "✦ ERROR")
+            } finally {
+                if (activeThinkingId == thinkingId) {
+                    activeThinkingId = -1L
+                    notifyGenerating(false)
+                }
             }
         }
     }
@@ -266,38 +507,42 @@ object ChatManager {
     }
 
     @Synchronized
-    private fun buildRecentChatContext(): String {
-        return messages.takeLast(6).joinToString("\n") { m ->
+    private fun trimSession(s: ChatSession) {
+        while (s.messages.size > 50) s.messages.removeAt(0)
+    }
+
+    @Synchronized
+    private fun buildRecentChatContext(ctx: Context, sessionId: String): String {
+        ensureLoaded(ctx)
+        val s = sessions.firstOrNull { it.id == sessionId } ?: return ""
+        return s.messages.filter { it.text != "ভাবছি..." }.takeLast(8).joinToString("\n") { m ->
             val who = if (m.isUser) "User" else "AI"
             val extra = if (m.planSteps.isNotBlank()) " [Plan(${m.planState}): ${m.planSteps.replace("\n", "; ")}]" else ""
-            "$who: ${m.text.take(180)}$extra"
+            "$who: ${m.text.take(220)}$extra"
         }
     }
 
     @Synchronized
     private fun replaceThinking(ctx: Context, id: Long, newText: String, meta: String?) {
-        val idx = messages.indexOfFirst { it.id == id }
-        val updated = ChatMessage(
-            id = id,
-            isUser = false,
-            text = newText,
-            meta = meta ?: "✦ HYM AI"
-        )
-        if (idx != -1) messages[idx] = updated else messages.add(updated)
-        MemoryStore.saveChat(ctx, messages)
-        val snap = messages.toList()
-        mainHandler.post {
-            chatListener?.invoke(snap)
-            sheetReplyListener?.invoke(newText, null)
-        }
+        ensureLoaded(ctx)
+        val updated = ChatMessage(id = id, isUser = false, text = newText, meta = meta ?: "✦ HYM AI")
+        replaceMessageExact(ctx, id, updated)
+        mainHandler.post { sheetReplyListener?.invoke(newText, null) }
     }
 
     @Synchronized
     private fun replaceMessageExact(ctx: Context, id: Long, msg: ChatMessage) {
-        val idx = messages.indexOfFirst { it.id == id }
-        if (idx != -1) messages[idx] = msg else messages.add(msg)
-        MemoryStore.saveChat(ctx, messages)
-        val snap = messages.toList()
-        mainHandler.post { chatListener?.invoke(snap) }
+        ensureLoaded(ctx)
+        for (s in sessions) {
+            val idx = s.messages.indexOfFirst { it.id == id }
+            if (idx != -1) {
+                s.messages[idx] = msg
+                persistAndNotify(ctx)
+                return
+            }
+        }
+        val cur = currentSession(ctx)
+        cur.messages.add(msg)
+        persistAndNotify(ctx)
     }
 }

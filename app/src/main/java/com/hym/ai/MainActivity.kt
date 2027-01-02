@@ -2,6 +2,8 @@ package com.hym.ai
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,10 +15,15 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import java.io.File
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +33,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -37,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    private lateinit var tvChatTitle: TextView
     private lateinit var tvEngineStatus: TextView
     private lateinit var tvContactsBadge: TextView
     private lateinit var tvBatteryBadge: TextView
@@ -50,6 +59,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMic: TextView
     private lateinit var btnVoiceLang: TextView
 
+    private lateinit var attachPreviewRow: LinearLayout
+    private lateinit var ivAttachThumb: ImageView
+    private lateinit var sidebarOverlay: FrameLayout
+    private lateinit var rvSessions: RecyclerView
+
     private lateinit var etGroqKeys: EditText
     private lateinit var etGeminiKeys: EditText
     private lateinit var etOrKeys: EditText
@@ -60,20 +74,53 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLogs: TextView
 
     private lateinit var chatAdapter: ChatAdapter
+    private lateinit var sessionAdapter: SessionAdapter
     private lateinit var voiceHelper: VoiceHelper
 
     private var pendingRelease: OtaRelease? = null
     private var isDownloadingOta = false
+    private var attachedImagePath: String = ""
+
+    private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        uiScope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                ChatImageHelper.saveScaledImageFromUri(this@MainActivity, uri)
+            }
+            if (savedPath != null) {
+                attachedImagePath = savedPath
+                val thumb = withContext(Dispatchers.IO) { ChatImageHelper.loadThumbnail(savedPath, 160) }
+                if (thumb != null) ivAttachThumb.setImageBitmap(thumb)
+                attachPreviewRow.visibility = View.VISIBLE
+            } else {
+                Toast.makeText(this@MainActivity, "ছবি লোড করা যায়নি", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         bindViews()
-        setupChat()
+        setupChatAndSidebar()
         setupVoice()
         setupListeners()
         loadSettingsIntoUi()
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    sidebarOverlay.visibility == View.VISIBLE -> toggleSidebar(false)
+                    settingsDrawer.visibility == View.VISIBLE || logsDrawer.visibility == View.VISIBLE ->
+                        showDrawer(settings = false, logs = false)
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
 
         if (!ConfigStore.hasAnyKey(this)) {
             showDrawer(settings = true, logs = false)
@@ -82,6 +129,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
+        tvChatTitle = findViewById(R.id.tvChatTitle)
         tvEngineStatus = findViewById(R.id.tvEngineStatus)
         tvContactsBadge = findViewById(R.id.tvContactsBadge)
         tvBatteryBadge = findViewById(R.id.tvBatteryBadge)
@@ -95,6 +143,11 @@ class MainActivity : AppCompatActivity() {
         btnMic = findViewById(R.id.btnMic)
         btnVoiceLang = findViewById(R.id.btnVoiceLang)
 
+        attachPreviewRow = findViewById(R.id.attachPreviewRow)
+        ivAttachThumb = findViewById(R.id.ivAttachThumb)
+        sidebarOverlay = findViewById(R.id.sidebarOverlay)
+        rvSessions = findViewById(R.id.rvSessions)
+
         etGroqKeys = findViewById(R.id.etGroqKeys)
         etGeminiKeys = findViewById(R.id.etGeminiKeys)
         etOrKeys = findViewById(R.id.etOrKeys)
@@ -105,42 +158,84 @@ class MainActivity : AppCompatActivity() {
         tvLogs = findViewById(R.id.tvLogs)
     }
 
-    private fun setupChat() {
+    private fun setupChatAndSidebar() {
         chatAdapter = ChatAdapter(
             onAllow = { msg ->
                 ensureNotifPermission()
-                ChatManager.approvePlan(this, msg) {
-                    moveTaskToBack(true)
-                }
+                ChatManager.approvePlan(this, msg) { moveTaskToBack(true) }
             },
-            onCancel = { msg ->
-                ChatManager.cancelPlan(this, msg)
+            onCancel = { msg -> ChatManager.cancelPlan(this, msg) },
+            onCopy = { msg ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("hym_msg", msg.text))
+                Toast.makeText(this, "Copied!", Toast.LENGTH_SHORT).show()
+            },
+            onEdit = { msg -> showEditMessageDialog(msg) },
+            onRegen = { msg ->
+                ensureNotifPermission()
+                ChatManager.regenerateReply(this, msg) { moveTaskToBack(true) }
             }
         )
         val lm = LinearLayoutManager(this).apply { stackFromEnd = true }
         rvChat.layoutManager = lm
         rvChat.adapter = chatAdapter
+
+        sessionAdapter = SessionAdapter(
+            onSelect = { session ->
+                ChatManager.switchSession(this, session.id)
+                tvChatTitle.text = if (session.title == "New Chat") "✦ HYM AI" else session.title
+                toggleSidebar(false)
+                showDrawer(settings = false, logs = false)
+            },
+            onRename = { session -> showRenameSessionDialog(session) },
+            onDelete = { session ->
+                AlertDialog.Builder(this)
+                    .setTitle("Delete Chat?")
+                    .setMessage("\"${session.title}\" মুছে ফেলতে চাও?")
+                    .setPositiveButton("Delete") { _, _ -> ChatManager.deleteSession(this, session.id) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        )
+        rvSessions.layoutManager = LinearLayoutManager(this)
+        rvSessions.adapter = sessionAdapter
     }
 
     private fun setupVoice() {
         updateVoiceLangBadge()
         voiceHelper = VoiceHelper(
             ctx = this,
-            onListening = { listening ->
-                btnMic.text = if (listening) "🔴" else "🎤"
-            },
+            onListening = { listening -> btnMic.text = if (listening) "🔴" else "🎤" },
             onResult = { spoken ->
                 etGoal.setText(spoken)
                 etGoal.setSelection(spoken.length)
                 sendCurrentInput()
             },
-            onError = { err ->
-                Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
-            }
+            onError = { err -> Toast.makeText(this, err, Toast.LENGTH_SHORT).show() }
         )
     }
 
     private fun setupListeners() {
+        findViewById<TextView>(R.id.btnOpenSidebar).setOnClickListener { toggleSidebar(true) }
+        findViewById<TextView>(R.id.btnCloseSidebar).setOnClickListener { toggleSidebar(false) }
+        sidebarOverlay.setOnClickListener { toggleSidebar(false) }
+
+        val startNewChatAction = {
+            ChatManager.createNewChat(this)
+            clearAttachment()
+            tvChatTitle.text = "✦ HYM AI"
+            toggleSidebar(false)
+            showDrawer(settings = false, logs = false)
+            Toast.makeText(this, "New Chat started", Toast.LENGTH_SHORT).show()
+        }
+        findViewById<TextView>(R.id.btnNewChatTop).setOnClickListener { startNewChatAction() }
+        findViewById<TextView>(R.id.btnSidebarNewChat).setOnClickListener { startNewChatAction() }
+
+        findViewById<TextView>(R.id.btnAttachImage).setOnClickListener {
+            pickImageLauncher.launch("image/*")
+        }
+        findViewById<TextView>(R.id.btnRemoveAttach).setOnClickListener { clearAttachment(deleteFile = true) }
+
         tvEngineStatus.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             Toast.makeText(this, "Turn ON 'HYM AI Engine'", Toast.LENGTH_LONG).show()
@@ -176,7 +271,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Floating Glass Pill OFF", Toast.LENGTH_SHORT).show()
             } else {
                 overlay.showPill()
-                Toast.makeText(this, "Floating Glass Pill ON — যেকোনো অ্যাপ থেকে ট্যাপ করো!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Floating Glass Pill ON", Toast.LENGTH_SHORT).show()
             }
             refreshBadges()
         }
@@ -195,18 +290,15 @@ class MainActivity : AppCompatActivity() {
             showDrawer(settings = false, logs = false)
         }
 
-        findViewById<TextView>(R.id.btnClearLogs).setOnClickListener {
-            ConfigStore.clearLogs()
-        }
+        findViewById<TextView>(R.id.btnClearLogs).setOnClickListener { ConfigStore.clearLogs() }
 
         findViewById<TextView>(R.id.btnClearChat).setOnClickListener {
             ChatManager.clearAll(this)
-            Toast.makeText(this, "Chat cleared", Toast.LENGTH_SHORT).show()
+            tvChatTitle.text = "✦ HYM AI"
+            Toast.makeText(this, "Current chat cleared", Toast.LENGTH_SHORT).show()
         }
 
-        findViewById<TextView>(R.id.btnMemoryMgr).setOnClickListener {
-            showMemoryDialog()
-        }
+        findViewById<TextView>(R.id.btnMemoryMgr).setOnClickListener { showMemoryDialog() }
 
         findViewById<TextView>(R.id.btnCheckOta).setOnClickListener {
             Toast.makeText(this, "Checking GitHub Releases...", Toast.LENGTH_SHORT).show()
@@ -230,7 +322,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<TextView>(R.id.btnSaveConfig).setOnClickListener {
-            val steps = etMaxSteps.text.toString().toIntOrNull() ?: 25
+            val steps = etMaxSteps.text.toString().toIntOrNull() ?: 30
             ConfigStore.save(
                 this,
                 etGroqKeys.text.toString(),
@@ -248,7 +340,6 @@ class MainActivity : AppCompatActivity() {
             showDrawer(settings = false, logs = false)
         }
 
-        // Composer: Voice Lang + Mic + Auto-Clear Send
         btnVoiceLang.setOnClickListener {
             ConfigStore.toggleVoiceLang(this)
             updateVoiceLangBadge()
@@ -259,22 +350,23 @@ class MainActivity : AppCompatActivity() {
                 ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
                 return@setOnClickListener
             }
-            if (voiceHelper.isListening()) {
-                voiceHelper.stop()
-            } else {
-                voiceHelper.start(ConfigStore.getVoiceLang(this))
-            }
+            if (voiceHelper.isListening()) voiceHelper.stop() else voiceHelper.start(ConfigStore.getVoiceLang(this))
         }
 
-        btnSend.setOnClickListener { sendCurrentInput() }
+        btnSend.setOnClickListener {
+            if (ChatManager.isGenerating) {
+                ChatManager.stopGeneration(this)
+            } else {
+                sendCurrentInput()
+            }
+        }
         etGoal.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
+            if (actionId == EditorInfo.IME_ACTION_SEND && !ChatManager.isGenerating) {
                 sendCurrentInput()
                 true
             } else false
         }
 
-        // 1-Tap Quick Routine Chips
         findViewById<TextView>(R.id.chipReadScreen).setOnClickListener {
             submitDirectPrompt("শেষ স্ক্রিনে কী লেখা ছিল সংক্ষেপে বলো।")
         }
@@ -292,18 +384,48 @@ class MainActivity : AppCompatActivity() {
             etGoal.requestFocus()
         }
         findViewById<TextView>(R.id.chipStopNow).setOnClickListener {
+            ChatManager.stopGeneration(this)
             AgentEngine.stop(HymAccessibilityService.instance)
             Toast.makeText(this, "Stopped", Toast.LENGTH_SHORT).show()
         }
     }
 
+    private fun toggleSidebar(open: Boolean) {
+        sidebarOverlay.visibility = if (open) View.VISIBLE else View.GONE
+    }
+
+    private fun clearAttachment(deleteFile: Boolean = false) {
+        if (deleteFile && attachedImagePath.isNotBlank()) {
+            try { File(attachedImagePath).delete() } catch (_: Exception) {}
+        }
+        attachedImagePath = ""
+        attachPreviewRow.visibility = View.GONE
+        ivAttachThumb.setImageDrawable(null)
+    }
+
+    private fun updateSendButtonState(generating: Boolean) {
+        if (generating) {
+            btnSend.text = "⏹"
+            btnSend.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            btnSend.setBackgroundResource(R.drawable.bg_btn_danger)
+        } else {
+            btnSend.text = "➤"
+            btnSend.setTextColor(0xFF06101B.toInt())
+            btnSend.setBackgroundResource(R.drawable.bg_btn_primary)
+        }
+    }
+
     private fun sendCurrentInput() {
         val text = etGoal.text.toString().trim()
-        if (text.isEmpty()) return
-        // AUTO-CLEAR INPUT BOX immediately!
+        val img = attachedImagePath
+        if (text.isEmpty() && img.isEmpty()) return
         etGoal.setText("")
+        clearAttachment()
         showDrawer(settings = false, logs = false)
-        submitDirectPrompt(text)
+        ensureNotifPermission()
+        ChatManager.sendUserMessage(this, text, fromOverlay = false, imagePath = img) {
+            moveTaskToBack(true)
+        }
     }
 
     private fun submitDirectPrompt(text: String) {
@@ -311,6 +433,47 @@ class MainActivity : AppCompatActivity() {
         ChatManager.sendUserMessage(this, text, fromOverlay = false) {
             moveTaskToBack(true)
         }
+    }
+
+    private fun showEditMessageDialog(msg: ChatMessage) {
+        val et = EditText(this).apply {
+            setText(msg.text)
+            setSelection(msg.text.length)
+            setPadding(36, 24, 36, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("✏️ Edit Message")
+            .setView(et)
+            .setPositiveButton("Resend") { _, _ ->
+                val updated = et.text.toString().trim()
+                if (updated.isNotEmpty()) {
+                    ensureNotifPermission()
+                    ChatManager.editAndResend(this, msg, updated) { moveTaskToBack(true) }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showRenameSessionDialog(session: ChatSession) {
+        val et = EditText(this).apply {
+            setText(session.title)
+            setSelection(session.title.length)
+            setPadding(36, 24, 36, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("✏️ Rename Chat")
+            .setView(et)
+            .setPositiveButton("Save") { _, _ ->
+                val title = et.text.toString().trim()
+                if (title.isNotEmpty()) {
+                    ChatManager.renameSession(this, session.id, title)
+                    val curTitle = ChatManager.getActiveTitle(this)
+                    tvChatTitle.text = if (curTitle == "New Chat") "✦ HYM AI" else curTitle
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showDrawer(settings: Boolean, logs: Boolean) {
@@ -376,17 +539,26 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshBadges()
         ConfigStore.setLogListener { text -> tvLogs.text = text }
-        ChatManager.setChatListener(this) { list ->
-            chatAdapter.submitList(list)
-            if (list.isNotEmpty()) {
-                rvChat.scrollToPosition(list.size - 1)
+        ChatManager.setListeners(
+            ctx = this,
+            onMessages = { list ->
+                chatAdapter.submitList(list)
+                if (list.isNotEmpty()) rvChat.scrollToPosition(list.size - 1)
+                val title = ChatManager.getActiveTitle(this)
+                tvChatTitle.text = if (title == "New Chat") "✦ HYM AI" else title
+            },
+            onSessions = { list, actId ->
+                sessionAdapter.submit(list, actId)
+            },
+            onGenerating = { gen ->
+                updateSendButtonState(gen)
             }
-        }
+        )
     }
 
     override fun onPause() {
         ConfigStore.setLogListener(null)
-        ChatManager.setChatListener(this, null)
+        ChatManager.setListeners(this, null, null, null)
         voiceHelper.stop()
         super.onPause()
     }
@@ -434,7 +606,6 @@ class MainActivity : AppCompatActivity() {
         tvBatteryBadge.setTextColor(ContextCompat.getColor(this, if (batOk) R.color.neon_green else R.color.neon_yellow))
 
         val pillOn = HymAccessibilityService.instance?.overlaySheet?.isPillShowing() == true
-        btnTogglePill.text = if (pillOn) "🫧 Pill ON" else "🫧 Pill"
         btnTogglePill.setTextColor(ContextCompat.getColor(this, if (pillOn) R.color.neon_cyan else R.color.text_primary))
     }
 

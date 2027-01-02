@@ -258,21 +258,23 @@ object AiClient {
         recentChat: String,
         savedMemory: String,
         screenContext: String,
+        imageJpegB64: String? = null,
         onStatus: (String) -> Unit
     ): AiReply {
         val screenBlock = if (screenContext.isNotBlank()) "\nCURRENT/LAST SCREEN:\n$screenContext" else ""
+        val imgHint = if (imageJpegB64 != null) "\nUSER ATTACHED AN IMAGE. Examine the image carefully to answer." else ""
         val prompt = """
 You are HYM AI, a highly intelligent personal Android agent speaking Bangla/Banglish/English matching the user. Address user informally as 'তুমি' in Bangla.
 Return ONLY valid JSON.
 
 USER MEMORY (nicknames/facts): $savedMemory
 RECENT CHAT:
-$recentChat$screenBlock
+$recentChat$screenBlock$imgHint
 
 USER MESSAGE: $userText
 
 Choose ONE mode:
-1. "chat" -> normal conversation, answering questions, or explaining/writing replies based on CURRENT/LAST SCREEN.
+1. "chat" -> normal conversation, answering questions, analyzing attached image, or explaining/writing replies based on CURRENT/LAST SCREEN.
 {"mode":"chat","reply":"concise helpful reply"}
 
 2. "memory_save" -> user explicitly asks to remember a nickname, phone number, or personal fact.
@@ -299,6 +301,10 @@ Rules:
 - If user refines the previous plan, merge with RECENT CHAT into a complete updated plan.
 - Keep "reply" and "plan_summary" short, crisp, and natural.
         """.trimIndent()
+
+        if (imageJpegB64 != null) {
+            return callVisionPool(ctx, prompt, imageJpegB64, "mode", smartBrain = true, onStatus = onStatus)
+        }
 
         return callTextPool(
             ctx = ctx,
@@ -427,9 +433,25 @@ Actions:
 {"memory":"done","action":"done","reason":"..."}
         """.trimIndent()
 
+        return try {
+            callVisionPool(ctx, prompt, somFrame.jpegB64, "action", smartBrain = false, onStatus = onStatus)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun callVisionPool(
+        ctx: Context,
+        prompt: String,
+        jpegB64: String,
+        requireKey: String,
+        smartBrain: Boolean,
+        onStatus: (String) -> Unit
+    ): AiReply {
+        var lastErr = "No Vision API key (add Gemini or OpenRouter key)"
         val gemKeys = ConfigStore.getGeminiKeys(ctx)
         if (gemKeys.isNotEmpty()) {
-            val models = getGeminiModels(gemKeys[0], smartBrain = false)
+            val models = getGeminiModels(gemKeys[0], smartBrain)
             val startIdx = Math.floorMod(gemCursor.getAndIncrement(), gemKeys.size)
             for (offset in gemKeys.indices) {
                 val ki = (startIdx + offset) % gemKeys.size
@@ -439,10 +461,11 @@ Actions:
                     val mTag = "gem:$ki:$model"
                     if (deadModels.contains("gem:$model") || isOnCooldown(mTag)) continue
                     try {
-                        onStatus("SoM Vision: Gem#${ki + 1}...")
-                        val obj = callGemini(key, model, prompt, somFrame.jpegB64, "action", smartBrain = false)
-                        return AiReply(obj, "SoM-Gem#${ki + 1}:$model")
+                        onStatus("👁 Vision: Gem#${ki + 1}...")
+                        val obj = callGemini(key, model, prompt, jpegB64, requireKey, smartBrain)
+                        return AiReply(obj, "👁Gem#${ki + 1}:$model")
                     } catch (e: Exception) {
+                        lastErr = "Gem#${ki + 1}($model): ${e.message}"
                         handleFailure("gem", ki, model, e.message.orEmpty())
                     }
                 }
@@ -462,13 +485,13 @@ Actions:
                     val mTag = "orv:$ki:$model"
                     if (deadModels.contains("orv:$model") || isOnCooldown(mTag)) continue
                     try {
-                        onStatus("SoM Vision: OR#${ki + 1}...")
+                        onStatus("👁 Vision: OR#${ki + 1}...")
                         val contentArr = JSONArray().apply {
                             put(JSONObject().put("type", "text").put("text", prompt))
                             put(
                                 JSONObject().put("type", "image_url").put(
                                     "image_url",
-                                    JSONObject().put("url", "data:image/jpeg;base64,${somFrame.jpegB64}")
+                                    JSONObject().put("url", "data:image/jpeg;base64,$jpegB64")
                                 )
                             )
                         }
@@ -478,18 +501,19 @@ Actions:
                             key = key,
                             model = model,
                             messages = messages,
-                            maxTokens = 260,
-                            requireKey = "action",
+                            maxTokens = if (smartBrain) 650 else 280,
+                            requireKey = requireKey,
                             isOpenRouter = true
                         )
-                        return AiReply(obj, "SoM-OR#${ki + 1}:${model.substringAfterLast('/')}")
+                        return AiReply(obj, "👁OR#${ki + 1}:${model.substringAfterLast('/')}")
                     } catch (e: Exception) {
+                        lastErr = "OR#${ki + 1}($model): ${e.message}"
                         handleFailure("orv", ki, model, e.message.orEmpty())
                     }
                 }
             }
         }
-        return null
+        throw RuntimeException("Vision failed ($lastErr)")
     }
 
     private fun callTextPool(
