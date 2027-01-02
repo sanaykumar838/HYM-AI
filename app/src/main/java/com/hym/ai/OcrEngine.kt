@@ -24,6 +24,23 @@ object OcrEngine {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
+    private fun isCleanOcrText(s: String): Boolean {
+        if (s.length < 2) return false
+        var alnum = 0
+        var weird = 0
+        for (ch in s) {
+            when {
+                ch.isLetterOrDigit() -> alnum++
+                ch == ' ' || ch in ".,-_'\"/():!?@#&+|" -> {}
+                else -> weird++
+            }
+        }
+        // Reject garbled Latin-OCR misreads of Bangla script or icons
+        if (alnum < 2) return false
+        if (weird > alnum) return false
+        return (alnum.toFloat() / s.length) >= 0.45f
+    }
+
     suspend fun recognizeScreen(service: AccessibilityService, maxHeight: Int = 1100): List<OcrLineItem> {
         val bmp = ScreenReader.captureScaledSoftwareBitmap(service, maxHeight = maxHeight) ?: return emptyList()
         val dm = service.resources.displayMetrics
@@ -34,7 +51,7 @@ object OcrEngine {
 
         return try {
             val image = InputImage.fromBitmap(bmp, 0)
-            val result = suspendCancellableCoroutine<List<OcrLineItem>> { cont ->
+            suspendCancellableCoroutine<List<OcrLineItem>> { cont ->
                 recognizer.process(image)
                     .addOnSuccessListener { visionText ->
                         val items = ArrayList<OcrLineItem>()
@@ -42,7 +59,7 @@ object OcrEngine {
                             for (line in block.lines) {
                                 val txt = line.text.replace(Regex("\\s+"), " ").trim()
                                 val box = line.boundingBox ?: continue
-                                if (txt.length < 2) continue
+                                if (!isCleanOcrText(txt)) continue
                                 val realRect = Rect(
                                     (box.left * scaleX).toInt().coerceIn(0, sw),
                                     (box.top * scaleY).toInt().coerceIn(0, sh),
@@ -61,7 +78,6 @@ object OcrEngine {
                         if (cont.isActive) cont.resume(emptyList())
                     }
             }
-            result
         } catch (e: Exception) {
             ConfigStore.log("[OCR] err: ${e.message}")
             emptyList()
@@ -73,10 +89,6 @@ object OcrEngine {
         }
     }
 
-    /**
-     * Merges offline ML Kit OCR text lines into a ScreenSnapshot so sparse/canvas apps
-     * (like FB Lite, Instagram, custom WebViews) get tappable [id]OCR@x,y elements for free!
-     */
     suspend fun enrichSnapshot(
         service: AccessibilityService,
         base: ScreenSnapshot,
@@ -93,7 +105,6 @@ object OcrEngine {
 
         for (o in ocrItems) {
             if (mergedMap.size >= maxTotal) break
-            // Skip status bar top noise
             if (o.yPct <= 4) continue
             val overlapsExisting = mergedMap.values.any { existing ->
                 val sameLabel = existing.label.equals(o.text, ignoreCase = true) ||

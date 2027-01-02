@@ -11,8 +11,8 @@ android {
         applicationId = "com.hym.ai"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "3.3.0"
+        versionCode = 13
+        versionName = "4.0.0"
     }
 
     signingConfigs {

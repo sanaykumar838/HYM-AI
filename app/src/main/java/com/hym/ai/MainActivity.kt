@@ -23,7 +23,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import java.io.File
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -32,8 +31,10 @@ import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -220,6 +221,10 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.btnCloseSidebar).setOnClickListener { toggleSidebar(false) }
         sidebarOverlay.setOnClickListener { toggleSidebar(false) }
 
+        findViewById<TextView>(R.id.btnOpenFbBrowser).setOnClickListener {
+            startActivity(Intent(this, FbBrowserActivity::class.java))
+        }
+
         val startNewChatAction = {
             ChatManager.createNewChat(this)
             clearAttachment()
@@ -288,6 +293,13 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<TextView>(R.id.btnCloseLogs).setOnClickListener {
             showDrawer(settings = false, logs = false)
+        }
+
+        findViewById<TextView>(R.id.btnCopyXrayReport).setOnClickListener {
+            val report = TraceStore.buildReport()
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("hym_xray_report", report))
+            Toast.makeText(this, "📋 X-Ray Report copied! Paste in chat to debug.", Toast.LENGTH_LONG).show()
         }
 
         findViewById<TextView>(R.id.btnClearLogs).setOnClickListener { ConfigStore.clearLogs() }
@@ -367,6 +379,9 @@ class MainActivity : AppCompatActivity() {
             } else false
         }
 
+        findViewById<TextView>(R.id.chipFbCampaign).setOnClickListener {
+            startActivity(Intent(this, FbBrowserActivity::class.java))
+        }
         findViewById<TextView>(R.id.chipReadScreen).setOnClickListener {
             submitDirectPrompt("শেষ স্ক্রিনে কী লেখা ছিল সংক্ষেপে বলো।")
         }
@@ -561,6 +576,11 @@ class MainActivity : AppCompatActivity() {
         ChatManager.setListeners(this, null, null, null)
         voiceHelper.stop()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        uiScope.cancel()
+        super.onDestroy()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

@@ -1,5 +1,6 @@
 package com.hym.ai
 
+import android.content.Intent
 import android.graphics.Rect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -62,15 +63,40 @@ object AgentEngine {
         stop(service)
         isPaused = false
         resumedFreshFlag = false
+        val pipeName = route.optString("pipeline", "ui_agent").lowercase()
+
+        // Direct handoff to HYM Built-in Facebook Campaign Browser!
+        if (pipeName == "fb_group_campaign") {
+            val postPrompt = route.optString("post_prompt").ifBlank {
+                route.optString("message").ifBlank { route.optString("clean_goal", rawGoal) }
+            }
+            val batchCount = route.optInt("batch_count", 6).coerceIn(1, 12)
+            ConfigStore.log("=== LAUNCHING FB CAMPAIGN BROWSER (batch=$batchCount) ===")
+            val intent = Intent(service, FbBrowserActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(FbBrowserActivity.EXTRA_AUTO_PROMPT, postPrompt)
+                putExtra(FbBrowserActivity.EXTRA_AUTO_BATCH, batchCount)
+                putExtra(FbBrowserActivity.EXTRA_CHAT_MSG_ID, chatMsgId)
+            }
+            service.startActivity(intent)
+            return
+        }
+
         HymForegroundService.startGuard(service, "Running: ${rawGoal.take(36)}")
+        TraceStore.startRun(rawGoal)
 
         currentJob = scope.launch {
             try {
                 val tStart = System.currentTimeMillis()
-                val pipeName = route.optString("pipeline", "ui_agent").lowercase()
-                ConfigStore.log("=== EXEC (v3.3 Super-Agent) [$pipeName]: $rawGoal ===")
+                ConfigStore.log("=== EXEC (v4.0 X-Ray Agent) [$pipeName]: $rawGoal ===")
                 service.showHud("Starting $pipeName...", paused = false)
-                delay(250)
+
+                // Smart wait until HYM AI finishes moving to background (max 1.2s)
+                for (w in 1..6) {
+                    delay(200)
+                    val curPkg = ScreenReader.findTargetRoot(service)?.packageName?.toString().orEmpty()
+                    if (curPkg.isNotEmpty() && curPkg != "com.hym.ai") break
+                }
 
                 val planSteps = ArrayList<String>()
                 val stepsArr = route.optJSONArray("steps")
@@ -90,6 +116,7 @@ object AgentEngine {
                         val totalSec = (System.currentTimeMillis() - tStart) / 1000.0
                         val badge = if (res.success) "Done!" else "Notice: ${res.summary.take(26)}"
                         ConfigStore.log("=== FINISHED (${"%.1f".format(totalSec)}s): ${res.summary} ===")
+                        TraceStore.finishRun(res.summary)
                         if (chatMsgId != -1L) {
                             ChatManager.updatePlanState(service, chatMsgId, if (res.success) "done" else "failed")
                         }
@@ -109,6 +136,7 @@ object AgentEngine {
                 }
 
                 val uiReport = runSuperAgentLoop(service, uiGoal, planSteps, autoStopOnSend)
+                TraceStore.finishRun(if (uiReport.first) "Done: ${uiReport.second}" else "Stopped / Incomplete")
                 if (chatMsgId != -1L) {
                     ChatManager.updatePlanState(service, chatMsgId, if (uiReport.first) "done" else "failed")
                 }
@@ -119,11 +147,13 @@ object AgentEngine {
                 HymForegroundService.stopGuard(service)
             } catch (_: CancellationException) {
                 ConfigStore.log("[STOPPED] Cancelled by user.")
+                TraceStore.finishRun("Cancelled by user")
                 if (chatMsgId != -1L) ChatManager.updatePlanState(service, chatMsgId, "cancelled")
                 service.hideHud()
                 HymForegroundService.stopGuard(service)
             } catch (e: Exception) {
                 ConfigStore.log("[ERROR] ${e.message}")
+                TraceStore.finishRun("Error: ${e.message}")
                 if (chatMsgId != -1L) ChatManager.updatePlanState(service, chatMsgId, "failed")
                 ChatManager.postSystemReport(service, "⚠️ এরর: ${e.message?.take(120)}")
                 service.showHud("Err: ${e.message?.take(30)}", paused = false)
@@ -235,7 +265,6 @@ object AgentEngine {
                 continue
             }
 
-            // AUTO OFFLINE ML KIT OCR: Enrich sparse/canvas apps (FB Lite, Instagram, etc.) for FREE!
             val needsAutoOcr = forceOcrNext ||
                 snap.elements.size < 8 ||
                 AppPlaybooks.isSparseCanvasApp(snap.activePackage)
@@ -246,6 +275,12 @@ object AgentEngine {
             }
 
             val uiMs = System.currentTimeMillis() - t0
+            val changedStatus = when {
+                step == 1 -> "START"
+                prevSig.isEmpty() -> "FRESH"
+                snap.signature == prevSig -> "NO (STUCK)"
+                else -> "YES"
+            }
 
             if (step > 1 && prevSig.isNotEmpty() && !messageSentAlready) {
                 lastFeedback = if (snap.signature == prevSig && lastFeedback.isBlank()) {
@@ -264,11 +299,42 @@ object AgentEngine {
             val scratchStr = formatScratchpadSummary(scratchpad)
             val playbookStr = AppPlaybooks.getPlaybookHint(goal, snap.activePackage)
 
+            // GOAL-DRIFT CRITIC (Self-Correction every 3 steps)
+            if (step >= 3 && step % 3 == 0 && !stuck2 && !messageSentAlready && snap.lines.size >= 2) {
+                val verdict = AiClient.evaluateGoalDrift(
+                    ctx = service,
+                    goal = goal,
+                    checklistBlock = checklistStr,
+                    history = history,
+                    uiLines = snap.lines,
+                    pkg = snap.activePackage
+                ) { st -> service.showHud("[$step] 🔍 Critic...", paused = false) }
+                if (verdict != null && !verdict.optBoolean("on_track", true)) {
+                    val advice = verdict.optString("advice", "Off-track! Go back and follow playbook.")
+                    val sugAct = verdict.optString("suggested_action", "back")
+                    ConfigStore.log("[🔍 CRITIC DRIFT] $advice (suggest=$sugAct)")
+                    lastFeedback = "CRITIC ALERT: $advice"
+                    if (sugAct == "back") {
+                        TraceStore.recordStep(step, snap.activePackage, snap.lines, "Critic", "back", advice, changedStatus)
+                        service.pressBack()
+                        delay(850)
+                        continue
+                    } else if (sugAct == "open_deep_link" && verdict.optString("target").isNotBlank()) {
+                        val tgt = verdict.optString("target")
+                        val res = AppPlaybooks.openDeepLink(service, tgt)
+                        TraceStore.recordStep(step, snap.activePackage, snap.lines, "Critic", "open_deep_link($tgt)", advice, changedStatus)
+                        ConfigStore.log("[CRITIC DEEP_LINK] $tgt -> $res")
+                        delay(1500)
+                        continue
+                    }
+                }
+            }
+
             var cmd: JSONObject? = null
             var engine = ""
             var activeSomMarks: Map<Int, Rect> = emptyMap()
 
-            // SMART STUCK RECOVERY (Smart Brain)
+            // SMART STUCK RECOVERY (Smart Brain + fixed need_vision handling!)
             if (stuck2 && (step - lastReplanStep >= 4) && snap.lines.size >= 2) {
                 lastReplanStep = step
                 try {
@@ -287,8 +353,22 @@ object AgentEngine {
                         memory = tip
                         ConfigStore.log("[🧠 RE-PLAN] $tip")
                     }
-                    cmd = rec.json
+                    var resolved = rec.json
                     engine = rec.engine
+                    if (resolved.optString("action") == "need_vision" && visionAllowed) {
+                        val som = SomVision.captureAnnotatedFrame(service, snap)
+                        val vReply = if (som != null) {
+                            activeSomMarks = som.markRects
+                            AiClient.decideSomVisionAction(service, goal, memory, history, som) { st ->
+                                service.showHud("[$step] $st", paused = false)
+                            }
+                        } else null
+                        if (vReply != null) {
+                            resolved = vReply.json
+                            engine = vReply.engine
+                        }
+                    }
+                    cmd = resolved
                     uiSigs.clear()
                 } catch (e: Exception) {
                     ConfigStore.log("[RE-PLAN skip] ${e.message}")
@@ -343,7 +423,6 @@ object AgentEngine {
                 }
             }
 
-            // Reset per-step custom feedback after passing it to AI
             lastFeedback = ""
 
             if (cmd == null) {
@@ -373,6 +452,9 @@ object AgentEngine {
             val act = actionCmd.optString("action", "?")
             val reason = actionCmd.optString("reason", "")
 
+            // Record X-Ray Step Trace
+            TraceStore.recordStep(step, snap.activePackage, snap.lines, engine, act, reason, changedStatus)
+
             if (messageSentAlready &&
                 (act == "send_whatsapp" ||
                     (snap.activePackage in CHAT_PACKAGES &&
@@ -385,14 +467,13 @@ object AgentEngine {
                 return Pair(true, finalSummary)
             }
 
-            ConfigStore.log("[$step/$maxSteps] $engine (${uiMs}ms UI | ${aiMs}ms AI) -> $act: $reason")
+            ConfigStore.log("[$step/$maxSteps] $engine (${uiMs}ms UI | ${aiMs}ms AI | Δ=$changedStatus) -> $act: $reason")
             service.showHud("[$step] ${act.uppercase()}: $reason", paused = false)
             HymForegroundService.updateGuard(service, "Step $step: $act — $reason")
 
             lastActDesc = "$act($reason)"
             history.add(lastActDesc)
 
-            // Handle Super-Agent Native Tools (UI-to-Pipeline Handoff!)
             when (act) {
                 "ocr_scan" -> {
                     forceOcrNext = true

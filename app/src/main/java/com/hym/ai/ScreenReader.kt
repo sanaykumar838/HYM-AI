@@ -41,6 +41,14 @@ object ScreenReader {
     @Volatile
     private var lastShotMs: Long = 0L
 
+    private val IGNORED_PACKAGES = setOf(
+        "com.hym.ai",
+        "com.android.systemui",
+        "com.google.android.inputmethod.latin",
+        "com.ridmik.ime",
+        "com.miui.securitycenter"
+    )
+
     fun captureUi(service: AccessibilityService, maxElements: Int = 42): ScreenSnapshot {
         val root = findTargetRoot(service)
             ?: return ScreenSnapshot(emptyList(), emptyMap(), "empty", "unknown")
@@ -80,7 +88,7 @@ object ScreenReader {
         fun walk(node: AccessibilityNodeInfo?, depth: Int, insideMergedClickable: Boolean) {
             if (node == null || depth > 34 || rawItems.size > 220) return
             val pkg = node.packageName?.toString().orEmpty()
-            if (pkg.isNotEmpty() && pkg != "com.android.systemui" && pkg != "com.hym.ai") {
+            if (pkg.isNotEmpty() && pkg !in IGNORED_PACKAGES) {
                 pkgCounts[pkg] = (pkgCounts[pkg] ?: 0) + 1
             }
             if (!node.isVisibleToUser || node.isPassword) return
@@ -201,21 +209,27 @@ object ScreenReader {
         return ScreenSnapshot(lines, map, sig, activePkg)
     }
 
+    /**
+     * Strictly resolves the foreground APPLICATION window, ignoring soft keyboards (IME),
+     * HYM AI overlays, and SystemUI notifications!
+     */
     fun findTargetRoot(service: AccessibilityService): AccessibilityNodeInfo? {
-        val active = service.rootInActiveWindow
-        if (active != null && active.packageName?.toString() != "com.hym.ai") {
-            return active
-        }
-        val windows = service.windows ?: return active
-        for (win in windows) {
-            if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                val r = win.root
-                if (r != null && r.packageName?.toString() != "com.hym.ai") {
-                    return r
-                }
+        val windows = service.windows
+        if (windows != null && windows.isNotEmpty()) {
+            var fallbackApp: AccessibilityNodeInfo? = null
+            for (win in windows) {
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val r = win.root ?: continue
+                val pkg = r.packageName?.toString().orEmpty()
+                if (pkg.isEmpty() || pkg in IGNORED_PACKAGES) continue
+                if (win.isActive || win.isFocused) return r
+                if (fallbackApp == null) fallbackApp = r
             }
+            if (fallbackApp != null) return fallbackApp
         }
-        return active
+        val active = service.rootInActiveWindow
+        val activePkg = active?.packageName?.toString().orEmpty()
+        return if (activePkg !in IGNORED_PACKAGES) active else active
     }
 
     suspend fun captureScaledSoftwareBitmap(service: AccessibilityService, maxHeight: Int = 720): Bitmap? {
@@ -223,7 +237,6 @@ object ScreenReader {
         val root = findTargetRoot(service)
         if (PrivacyShield.isSensitiveScreen(root) != null) return null
 
-        // Enforce 1.2s Android screenshot rate-limit guard
         val elapsed = System.currentTimeMillis() - lastShotMs
         if (elapsed < 1200L) {
             delay(1200L - elapsed)
@@ -274,17 +287,6 @@ object ScreenReader {
             } catch (_: Exception) {
                 if (cont.isActive) cont.resume(null)
             }
-        }
-    }
-
-    suspend fun captureScreenshotJpegBase64(service: AccessibilityService): String? {
-        val bmp = captureScaledSoftwareBitmap(service, 720) ?: return null
-        return try {
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 62, baos)
-            Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-        } finally {
-            bmp.recycle()
         }
     }
 

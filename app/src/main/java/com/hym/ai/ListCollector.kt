@@ -53,14 +53,12 @@ object ListCollector {
             }
 
             val pageTexts = ArrayList<String>()
-            // 1. Collect from Accessibility DOM (ignore top header & bottom nav bars)
             for (el in snap.elements.values) {
                 if (el.yPct in 12..91 && el.label.isNotBlank()) {
                     pageTexts.add(el.label)
                 }
             }
 
-            // 2. Always supplement with Offline ML Kit OCR on sparse/canvas apps or when few DOM texts exist
             if (pageTexts.size < 6 || AppPlaybooks.isSparseCanvasApp(snap.activePackage)) {
                 val ocrLines = OcrEngine.recognizeScreen(service, maxHeight = 1100)
                 for (o in ocrLines) {
@@ -72,7 +70,6 @@ object ListCollector {
 
             var newlyAdded = 0
             for (raw in pageTexts) {
-                // Split pipe-merged labels from ScreenReader
                 val parts = raw.split(" | ")
                 for (part in parts) {
                     val cleaned = part.replace(Regex("\\s+"), " ").trim()
@@ -107,16 +104,18 @@ object ListCollector {
 
         var finalList = rawMap.values.toList()
 
-        // Optional 1-call Fast AI cleanup to strip leftover subtitles/metadata cleanly
+        // Chunked AI cleanup so 60-70 items NEVER truncate JSON!
         if (finalList.size >= 3 && filterHint.isNotBlank() && ConfigStore.hasAnyKey(service)) {
             onStatus("Cleaning ${finalList.size} items...")
-            val aiCleaned = AiClient.cleanCollectedList(service, finalList, filterHint, sortAz)
-            if (aiCleaned.isNotEmpty()) {
-                finalList = aiCleaned
+            val cleanedAll = ArrayList<String>()
+            val chunks = finalList.chunked(35)
+            for (chunk in chunks) {
+                val aiCleaned = AiClient.cleanCollectedList(service, chunk, filterHint, sortAz = false)
+                if (aiCleaned.isNotEmpty()) cleanedAll.addAll(aiCleaned) else cleanedAll.addAll(chunk)
             }
+            if (cleanedAll.isNotEmpty()) finalList = cleanedAll
         }
 
-        // Deduplicate & enforce A-Z sort in code (100% reliable)
         val dedup = LinkedHashMap<String, String>()
         for (item in finalList) {
             val c = item.trim()

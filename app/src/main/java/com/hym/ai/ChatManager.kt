@@ -1,6 +1,7 @@
 package com.hym.ai
 
 import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.CancellationException
@@ -30,7 +31,7 @@ object ChatManager {
     private var generatingListener: ((Boolean) -> Unit)? = null
     private var sheetReplyListener: ((reply: String, pendingPlanMsg: ChatMessage?) -> Unit)? = null
 
-    private val SENSITIVE_PIPELINES = setOf("yt_to_whatsapp", "whatsapp_msg", "dial")
+    private val SENSITIVE_PIPELINES = setOf("yt_to_whatsapp", "whatsapp_msg", "dial", "fb_group_campaign")
     private val SENSITIVE_WORDS = listOf(
         "send", "message", "sms", "post", "comment", "delete", "remove", "call", "dial",
         "pay", "transfer", "buy", "order", "share", "পাঠাও", "মেসেজ", "কল", "পোস্ট", "ডিলিট", "কমেন্ট"
@@ -46,7 +47,7 @@ object ChatManager {
     private fun welcomeMessage(): ChatMessage = ChatMessage(
         id = System.currentTimeMillis(),
         isUser = false,
-        text = "হাই! আমি HYM AI v3.3 ✦\nযেকোনো প্রশ্ন, ছবি বিশ্লেষণ বা ফোনের কাজ—সব এক জায়গায়। ☰ থেকে আগের চ্যাট দেখতে বা নতুন চ্যাট খুলতে পারো।"
+        text = "হাই! আমি HYM AI v4.0 ✦\nএখন Built-in FB Browser (🌐 FB), ৬০–৭০ গ্রুপ Vault, আর X-Ray Debugger যুক্ত আছে। চ্যাটে যেকোনো প্রশ্ন বা গ্রুপ পোস্টের কমান্ড দাও!"
     )
 
     @Synchronized
@@ -462,7 +463,8 @@ object ChatManager {
                                     sheetReplyListener?.invoke("⚡ $replyText", null)
                                     onRequireBackground()
                                 }
-                                AgentEngine.executePreparedRoute(svc, json, text, thinkingId)
+                                val cleanGoal = json.optString("clean_goal").ifBlank { text }
+                                AgentEngine.executePreparedRoute(svc, json, cleanGoal, thinkingId)
                             }
                         }
                     }
@@ -472,7 +474,6 @@ object ChatManager {
                     }
                 }
             } catch (_: CancellationException) {
-                // Handled by stopGeneration
             } catch (e: Exception) {
                 replaceThinking(ctx, thinkingId, "⚠️ এরর: ${e.message?.take(120)}", "✦ ERROR")
             } finally {
@@ -485,16 +486,36 @@ object ChatManager {
     }
 
     fun approvePlan(ctx: Context, msg: ChatMessage, onBackground: () -> Unit = {}) {
-        val svc = HymAccessibilityService.instance
-        if (svc == null) {
-            postSystemReport(ctx, "⚠️ আগে Accessibility Settings থেকে 'HYM AI Engine' চালু করো।")
-            return
-        }
         try {
             val route = JSONObject(msg.planRouteJson)
+            val pipe = route.optString("pipeline", "ui_agent").lowercase()
+
+            // Built-in FB Browser campaign does NOT even require Accessibility to be on!
+            if (pipe == "fb_group_campaign") {
+                updatePlanState(ctx, msg.id, "approved")
+                val postPrompt = route.optString("post_prompt").ifBlank {
+                    route.optString("message").ifBlank { route.optString("clean_goal", msg.planSteps) }
+                }
+                val batchCount = route.optInt("batch_count", 6).coerceIn(1, 12)
+                val intent = Intent(ctx, FbBrowserActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(FbBrowserActivity.EXTRA_AUTO_PROMPT, postPrompt)
+                    putExtra(FbBrowserActivity.EXTRA_AUTO_BATCH, batchCount)
+                    putExtra(FbBrowserActivity.EXTRA_CHAT_MSG_ID, msg.id)
+                }
+                ctx.startActivity(intent)
+                return
+            }
+
+            val svc = HymAccessibilityService.instance
+            if (svc == null) {
+                postSystemReport(ctx, "⚠️ আগে Accessibility Settings থেকে 'HYM AI Engine' চালু করো।")
+                return
+            }
             updatePlanState(ctx, msg.id, "approved")
             onBackground()
-            AgentEngine.executePreparedRoute(svc, route, msg.planSteps.ifBlank { msg.text }, msg.id)
+            val cleanGoal = route.optString("clean_goal").ifBlank { msg.planSteps.ifBlank { msg.text } }
+            AgentEngine.executePreparedRoute(svc, route, cleanGoal, msg.id)
         } catch (e: Exception) {
             updatePlanState(ctx, msg.id, "failed")
             postSystemReport(ctx, "⚠️ প্ল্যান চালু করা যায়নি: ${e.message}")
