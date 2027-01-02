@@ -264,7 +264,7 @@ object AiClient {
         val screenBlock = if (screenContext.isNotBlank()) "\nCURRENT/LAST SCREEN:\n$screenContext" else ""
         val imgHint = if (imageJpegB64 != null) "\nUSER ATTACHED AN IMAGE. Examine the image carefully to answer." else ""
         val prompt = """
-You are HYM AI, a highly intelligent personal Android agent speaking Bangla/Banglish/English matching the user. Address user informally as 'তুমি' in Bangla.
+You are HYM AI, a highly intelligent personal Android Super-Agent speaking Bangla/Banglish/English matching the user. Address user informally as 'তুমি' in Bangla.
 Return ONLY valid JSON.
 
 USER MEMORY (nicknames/facts): $savedMemory
@@ -293,10 +293,10 @@ Supported pipelines for mode="plan":
 - "web_search": Google web search (query) [sensitive=false]
 - "dial": Call someone (contact, contact_alt, phone) [sensitive=true]
 - "alarm": Set alarm (hour, minute, label) [sensitive=false]
-- "ui_agent": Any complex or multi-step app task (Telegram, Instagram, cross-app copy/share, settings, shopping, forms, etc.) (clean_goal, steps) [sensitive=true if sending/posting/deleting/paying else false]
+- "ui_agent": Complex multi-step tasks (e.g. open FB Lite -> Your Groups -> scroll_and_collect A-Z list -> send_whatsapp; or Telegram/Instagram/cross-app workflows) (clean_goal, steps) [sensitive=true if sending/posting/deleting/paying else false]
 
 Rules:
-- For "ui_agent" tasks, ALWAYS break the task into 2 to 6 crisp, actionable milestones inside "steps" array!
+- For "ui_agent" tasks, ALWAYS break into 2-5 clear milestones in "steps". Remember the UI agent has built-in tools: scroll_and_collect (auto-scrolls & collects A-Z lists), send_whatsapp (sends collected @list directly), open_deep_link, and offline OCR!
 - Always set BOTH "contact" and "contact_alt" (English + Bangla spelling) for contacts.
 - If user refines the previous plan, merge with RECENT CHAT into a complete updated plan.
 - Keep "reply" and "plan_summary" short, crisp, and natural.
@@ -309,11 +309,51 @@ Rules:
         return callTextPool(
             ctx = ctx,
             prompt = prompt,
-            maxTokens = 600,
+            maxTokens = 650,
             requireKey = "mode",
             smartBrain = true,
             onStatus = onStatus
         )
+    }
+
+    fun cleanCollectedList(
+        ctx: Context,
+        rawItems: List<String>,
+        filterHint: String,
+        sortAz: Boolean
+    ): List<String> {
+        return try {
+            val joined = rawItems.take(90).joinToString("\n")
+            val prompt = """
+Filter this raw OCR/UI text extracted from an Android screen.
+Keep ONLY genuine items matching: "$filterHint".
+Remove UI buttons, navigation tabs, timestamps, member/post counts, subtitles, and duplicate fragments.
+${if (sortAz) "Sort the kept items alphabetically A-Z." else "Keep original order."}
+Return ONLY JSON: {"items":["Item 1","Item 2"]}
+
+RAW LINES:
+$joined
+            """.trimIndent()
+
+            val reply = callTextPool(
+                ctx = ctx,
+                prompt = prompt,
+                maxTokens = 700,
+                requireKey = "items",
+                smartBrain = false,
+                onStatus = {}
+            )
+            val arr = reply.json.optJSONArray("items") ?: return emptyList()
+            val out = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i).trim()
+                if (s.length >= 2) out.add(s)
+            }
+            out
+        } catch (e: Exception) {
+            ConfigStore.log("[COLLECT clean skip] ${e.message}")
+            emptyList()
+        }
     }
 
     fun replanWhenStuck(
@@ -321,30 +361,32 @@ Rules:
         goal: String,
         checklistBlock: String,
         scratchpad: String,
+        playbook: String,
         history: List<String>,
         uiLines: List<String>,
         pkg: String,
         onStatus: (String) -> Unit
     ): AiReply {
+        val pb = if (playbook.isNotBlank()) "\nPLAYBOOK: $playbook" else ""
         val prompt = """
-Android Agent STUCK RECOVERY (Smart Brain). Return ONLY JSON.
+Android Super-Agent STUCK RECOVERY (Smart Brain). Return ONLY JSON.
 GOAL: $goal
 CHECKLIST: $checklistBlock
-SCRATCHPAD: ${scratchpad.ifBlank { "empty" }}
+SCRATCHPAD: ${scratchpad.ifBlank { "empty" }}$pb
 APP: $pkg
 RECENT FAILED STEPS: ${history.takeLast(5).joinToString(" -> ")}
 CURRENT UI:
-${uiLines.take(35).joinToString("\n")}
+${uiLines.take(36).joinToString("\n")}
 
-Analyze WHY the agent is stuck and give a concrete recovery tip + next best action (e.g., scroll_down, back, open_app, tap_id, or need_vision).
+Analyze WHY the agent is stuck and pick the best recovery action (tap_id, open_deep_link, ocr_scan, scroll_and_collect, send_whatsapp, scroll_down, back, open_app, need_vision, or done).
 Return JSON:
-{"recovery_tip":"1 short sentence strategy","action":"tap_id|scroll_down|back|open_app|need_vision|done","id":0,"app":"","reason":"short reason"}
+{"recovery_tip":"1 short sentence strategy","action":"tap_id|open_deep_link|ocr_scan|scroll_and_collect|send_whatsapp|scroll_down|back|open_app|need_vision|done","id":0,"target":"","app":"","reason":"short reason"}
         """.trimIndent()
 
         return callTextPool(
             ctx = ctx,
             prompt = prompt,
-            maxTokens = 320,
+            maxTokens = 340,
             requireKey = "action",
             smartBrain = true,
             onStatus = onStatus
@@ -356,6 +398,7 @@ Return JSON:
         goal: String,
         checklistBlock: String,
         scratchpad: String,
+        playbook: String,
         memory: String,
         lastFeedback: String,
         history: List<String>,
@@ -366,30 +409,38 @@ Return JSON:
     ): AiReply {
         val uiBlock = uiLines.joinToString("\n")
         val fb = if (lastFeedback.isNotBlank()) "\nLAST: $lastFeedback" else ""
-        val pad = if (scratchpad.isNotBlank()) "\nNOTES: $scratchpad" else ""
+        val pad = if (scratchpad.isNotBlank()) "\nNOTES (use @key in tools): $scratchpad" else ""
         val chk = if (checklistBlock.isNotBlank()) "\nCHECKLIST: $checklistBlock" else ""
-        val vis = if (allowVision) "Use need_vision ONLY if target icon is missing or unlabeled." else "No need_vision."
+        val pb = if (playbook.isNotBlank()) "\nPLAYBOOK: $playbook" else ""
+        val vis = if (allowVision) "Use need_vision ONLY if target icon (like ≡ menu) has no text/OCR label." else "No need_vision."
 
         val prompt = """
-Android UI Agent. Pick 1 next action. Return ONLY JSON.
-GOAL: $goal$chk$pad
+Android Super-Agent. Pick 1 next action. Return ONLY JSON.
+GOAL: $goal$chk$pad$pb
 APP: $pkg | MEMO: ${memory.ifBlank { "start" }}$fb
 RECENT: ${history.takeLast(4).joinToString(" -> ").ifBlank { "none" }}
-UI (B=Btn, IN=Input, T=Text, @x,y=pos%):
+UI (B=Btn, IN=Input, T=Text, OCR=OfflineText, @x,y=pos%):
 $uiBlock
 
 Rules:
-- Focus on the current [>] checklist step. Add "step_done":true when that step finishes.
-- To remember info across apps (price, link, text), add "save_note":"key=value".
-- Enter never sends chat messages (tap Send button next). Use submit:true only for search boxes.
-- NEVER paste/type/send the same message twice—once Send is tapped, return done immediately!
+- Focus on current [>] checklist step. Add "step_done":true when that step finishes.
+- To collect a long scrollable list (groups, contacts, items), navigate to the list first, then call "scroll_and_collect" ONCE!
+- To send WhatsApp messages or collected @key lists, call "send_whatsapp" directly (NEVER manually open WhatsApp if you can call send_whatsapp!).
+- To jump straight to supported pages (fb_groups, fb_lite_groups, android_wifi, or any URL), use "open_deep_link".
+- If screen text is missing on a canvas app, call "ocr_scan" (free offline) before "need_vision".
+- NEVER paste/type/send the same message twice—once sent, return done immediately!
 - $vis
 
 Actions:
 {"memory":"short note","save_note":"","step_done":false,"action":"tap_id","id":12,"reason":"5 words"}
 {"memory":"...","action":"tap_and_type","id":5,"text":"abc","submit":true,"reason":"..."}
 {"memory":"...","action":"tap_and_paste","id":9,"reason":"..."}
-{"memory":"...","action":"open_app","app":"facebook","reason":"..."}
+{"memory":"...","action":"open_app","app":"fb lite","reason":"..."}
+{"memory":"...","action":"open_deep_link","target":"fb_lite_groups","reason":"..."}
+{"memory":"...","action":"ocr_scan","reason":"read canvas text offline"}
+{"memory":"...","action":"scroll_and_collect","max_scrolls":10,"sort_az":true,"filter_hint":"Facebook group names","save_as":"groups","reason":"collect all groups A-Z"}
+{"memory":"...","action":"send_whatsapp","contact":"Suman","contact_alt":"সুমন","message":"Group List:\n@groups","reason":"send list via WhatsApp"}
+{"memory":"...","action":"copy_text","text":"@groups","reason":"copy list"}
 {"memory":"...","action":"scroll_down","reason":"..."}
 {"memory":"...","action":"scroll_up","reason":"..."}
 {"memory":"...","action":"back","reason":"..."}
@@ -400,7 +451,7 @@ Actions:
         return callTextPool(
             ctx = ctx,
             prompt = prompt,
-            maxTokens = 280,
+            maxTokens = 320,
             requireKey = "action",
             smartBrain = false,
             onStatus = onStatus
@@ -421,11 +472,11 @@ Pick 1 next action. Return ONLY JSON.
 GOAL: $goal
 MEMO: $memory
 RECENT: ${history.takeLast(4).joinToString(" -> ").ifBlank { "none" }}
-MARKS: ${somFrame.markLegend.take(500)}
+MARKS: ${somFrame.markLegend.take(550)}
 
 Prefer "tap_mark" with exact badge number! Fallback to "tap" (x,y 0-1000) only if target has no badge.
 Actions:
-{"memory":"...","action":"tap_mark","mark":7,"reason":"tap search icon"}
+{"memory":"...","action":"tap_mark","mark":7,"reason":"tap top-right menu icon"}
 {"memory":"...","action":"tap","x":500,"y":500,"reason":"..."}
 {"memory":"...","action":"type","text":"...","submit":true,"reason":"..."}
 {"memory":"...","action":"scroll_down","reason":"..."}
@@ -733,7 +784,7 @@ Actions:
 
         val genCfg = JSONObject()
             .put("temperature", if (smartBrain) 0.2 else 0.12)
-            .put("maxOutputTokens", if (smartBrain) 1024 else 420)
+            .put("maxOutputTokens", if (smartBrain) 1024 else 480)
 
         if (model.startsWith("gemini-")) {
             genCfg.put("responseMimeType", "application/json")

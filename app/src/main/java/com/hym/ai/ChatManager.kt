@@ -46,7 +46,7 @@ object ChatManager {
     private fun welcomeMessage(): ChatMessage = ChatMessage(
         id = System.currentTimeMillis(),
         isUser = false,
-        text = "হাই! আমি HYM AI v3.2 ✦\nযেকোনো প্রশ্ন, ছবি বিশ্লেষণ বা ফোনের কাজ—সব এক জায়গায়। ☰ থেকে আগের চ্যাট দেখতে বা নতুন চ্যাট খুলতে পারো।"
+        text = "হাই! আমি HYM AI v3.3 ✦\nযেকোনো প্রশ্ন, ছবি বিশ্লেষণ বা ফোনের কাজ—সব এক জায়গায়। ☰ থেকে আগের চ্যাট দেখতে বা নতুন চ্যাট খুলতে পারো।"
     )
 
     @Synchronized

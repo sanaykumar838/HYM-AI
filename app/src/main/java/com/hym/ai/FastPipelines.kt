@@ -18,6 +18,18 @@ data class PipelineResult(
 
 object FastPipelines {
 
+    suspend fun sendWhatsAppDirect(
+        service: HymAccessibilityService,
+        contact: String,
+        contactAlt: String,
+        message: String
+    ): PipelineResult {
+        if (contact.isBlank() || message.isBlank()) {
+            return PipelineResult(true, false, "Missing contact or message.")
+        }
+        return deliverWhatsAppMessage(service, contact, contactAlt, message, "Tool")
+    }
+
     suspend fun run(service: HymAccessibilityService, route: JSONObject, rawGoal: String): PipelineResult {
         return when (route.optString("pipeline").trim().lowercase()) {
             "yt_to_whatsapp" -> runYtToWhatsApp(service, route)
@@ -319,7 +331,7 @@ object FastPipelines {
 
         if (!searchClicked) {
             val fbGoal = "We opened $app. Tap the Search icon, type '$query' and submit search, then return done."
-            return PipelineResult(false, false, "Handing search to UI/SoM agent", fbGoal)
+            return PipelineResult(false, false, "Handing search to UI/OCR agent", fbGoal)
         }
 
         service.showHud("Searching '$query'...")
@@ -367,7 +379,7 @@ object FastPipelines {
         }
 
         val fbGoal = "We are in $app. Type '$query' into search and submit search, then return done."
-        return PipelineResult(false, false, "Handing to UI/SoM agent", fbGoal)
+        return PipelineResult(false, false, "Handing to UI/OCR agent", fbGoal)
     }
 
     private fun findSearchTriggerNode(root: AccessibilityNodeInfo, screenH: Int): AccessibilityNodeInfo? {

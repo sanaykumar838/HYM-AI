@@ -11,8 +11,8 @@ android {
         applicationId = "com.hym.ai"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "3.2.0"
+        versionCode = 12
+        versionName = "3.3.0"
     }
 
     signingConfigs {
@@ -61,4 +61,5 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

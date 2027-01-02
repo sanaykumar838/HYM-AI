@@ -68,7 +68,7 @@ object AgentEngine {
             try {
                 val tStart = System.currentTimeMillis()
                 val pipeName = route.optString("pipeline", "ui_agent").lowercase()
-                ConfigStore.log("=== EXEC (v3.1 Dual-Brain) [$pipeName]: $rawGoal ===")
+                ConfigStore.log("=== EXEC (v3.3 Super-Agent) [$pipeName]: $rawGoal ===")
                 service.showHud("Starting $pipeName...", paused = false)
                 delay(250)
 
@@ -108,12 +108,12 @@ object AgentEngine {
                     }
                 }
 
-                val uiSuccess = runDualBrainUiLoop(service, uiGoal, planSteps, autoStopOnSend)
+                val uiReport = runSuperAgentLoop(service, uiGoal, planSteps, autoStopOnSend)
                 if (chatMsgId != -1L) {
-                    ChatManager.updatePlanState(service, chatMsgId, if (uiSuccess) "done" else "failed")
+                    ChatManager.updatePlanState(service, chatMsgId, if (uiReport.first) "done" else "failed")
                 }
-                if (uiSuccess) {
-                    ChatManager.postSystemReport(service, "✅ টাস্ক সম্পন্ন হয়েছে!")
+                if (uiReport.first) {
+                    ChatManager.postSystemReport(service, uiReport.second.ifBlank { "✅ টাস্ক সম্পন্ন হয়েছে!" })
                 }
                 service.hideHud()
                 HymForegroundService.stopGuard(service)
@@ -172,12 +172,28 @@ object AgentEngine {
         }.joinToString(" | ")
     }
 
-    private suspend fun runDualBrainUiLoop(
+    private fun formatScratchpadSummary(pad: Map<String, String>): String {
+        if (pad.isEmpty()) return ""
+        return pad.entries.joinToString("; ") { (k, v) ->
+            val preview = if (v.length > 90) "${v.take(80).replace("\n", ", ")}... (${v.lines().size} lines)" else v.replace("\n", ", ")
+            "$k=$preview"
+        }
+    }
+
+    private fun expandPlaceholders(raw: String, pad: Map<String, String>): String {
+        var out = raw
+        for ((k, v) in pad) {
+            out = out.replace("@$k", v)
+        }
+        return out
+    }
+
+    private suspend fun runSuperAgentLoop(
         service: HymAccessibilityService,
         goal: String,
         checklist: List<String>,
         autoStopOnSend: Boolean
-    ): Boolean {
+    ): Pair<Boolean, String> {
         val maxSteps = ConfigStore.getMaxSteps(service)
         val visionAllowed = ConfigStore.isVisionEnabled(service)
         val history = ArrayList<String>()
@@ -191,15 +207,17 @@ object AgentEngine {
         var lastActDesc = ""
         var messageSentAlready = false
         var lastReplanStep = -5
+        var forceOcrNext = false
+        var finalSummary = "✅ টাস্ক সম্পন্ন হয়েছে!"
 
         if (checklist.isNotEmpty()) {
             ConfigStore.log("[CHECKLIST] ${checklist.joinToString(" -> ")}")
         }
 
         for (step in 1..maxSteps) {
-            if (!isRunning) return false
+            if (!isRunning) return Pair(false, "")
             waitIfPaused()
-            if (!isRunning) return false
+            if (!isRunning) return Pair(false, "")
 
             if (resumedFreshFlag) {
                 resumedFreshFlag = false
@@ -209,8 +227,7 @@ object AgentEngine {
             }
 
             val t0 = System.currentTimeMillis()
-            val snap = ScreenReader.captureUi(service, maxElements = 42)
-            val uiMs = System.currentTimeMillis() - t0
+            var snap = ScreenReader.captureUi(service, maxElements = 42)
 
             if (snap.privacyReason != null) {
                 pause(service, "🛡️ ${snap.privacyReason} — tap RESUME after leaving")
@@ -218,11 +235,25 @@ object AgentEngine {
                 continue
             }
 
+            // AUTO OFFLINE ML KIT OCR: Enrich sparse/canvas apps (FB Lite, Instagram, etc.) for FREE!
+            val needsAutoOcr = forceOcrNext ||
+                snap.elements.size < 8 ||
+                AppPlaybooks.isSparseCanvasApp(snap.activePackage)
+            if (needsAutoOcr) {
+                forceOcrNext = false
+                service.showHud("[$step] 👁 Offline OCR...", paused = false)
+                snap = OcrEngine.enrichSnapshot(service, snap, maxTotal = 46)
+            }
+
+            val uiMs = System.currentTimeMillis() - t0
+
             if (step > 1 && prevSig.isNotEmpty() && !messageSentAlready) {
-                lastFeedback = if (snap.signature == prevSig) {
-                    "Screen did NOT change after $lastActDesc. Try another element/scroll or need_vision."
-                } else {
+                lastFeedback = if (snap.signature == prevSig && lastFeedback.isBlank()) {
+                    "Screen did NOT change after $lastActDesc. Try another element, open_deep_link, or need_vision."
+                } else if (lastFeedback.isBlank()) {
                     "Screen updated (${snap.activePackage})."
+                } else {
+                    lastFeedback
                 }
             }
             prevSig = snap.signature
@@ -230,13 +261,15 @@ object AgentEngine {
 
             val stuck2 = uiSigs.size >= 2 && uiSigs[uiSigs.lastIndex] == uiSigs[uiSigs.lastIndex - 1]
             val checklistStr = formatChecklist(checklist, checklistIdx)
-            val scratchStr = if (scratchpad.isEmpty()) "" else scratchpad.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val scratchStr = formatScratchpadSummary(scratchpad)
+            val playbookStr = AppPlaybooks.getPlaybookHint(goal, snap.activePackage)
 
             var cmd: JSONObject? = null
             var engine = ""
             var activeSomMarks: Map<Int, Rect> = emptyMap()
 
-            if (stuck2 && (step - lastReplanStep >= 4) && snap.lines.size >= 3) {
+            // SMART STUCK RECOVERY (Smart Brain)
+            if (stuck2 && (step - lastReplanStep >= 4) && snap.lines.size >= 2) {
                 lastReplanStep = step
                 try {
                     val rec = AiClient.replanWhenStuck(
@@ -244,6 +277,7 @@ object AgentEngine {
                         goal = goal,
                         checklistBlock = checklistStr,
                         scratchpad = scratchStr,
+                        playbook = playbookStr,
                         history = history,
                         uiLines = snap.lines,
                         pkg = snap.activePackage
@@ -262,12 +296,13 @@ object AgentEngine {
             }
 
             if (cmd == null) {
-                if (snap.lines.size >= 3 && !(stuck2 && visionAllowed)) {
+                if (snap.lines.size >= 2 && !(stuck2 && visionAllowed)) {
                     val reply = AiClient.decideUiStep(
                         ctx = service,
                         goal = goal,
                         checklistBlock = checklistStr,
                         scratchpad = scratchStr,
+                        playbook = playbookStr,
                         memory = memory,
                         lastFeedback = lastFeedback,
                         history = history,
@@ -308,6 +343,9 @@ object AgentEngine {
                 }
             }
 
+            // Reset per-step custom feedback after passing it to AI
+            lastFeedback = ""
+
             if (cmd == null) {
                 delay(900)
                 continue
@@ -336,14 +374,15 @@ object AgentEngine {
             val reason = actionCmd.optString("reason", "")
 
             if (messageSentAlready &&
-                snap.activePackage in CHAT_PACKAGES &&
-                (act == "tap_and_paste" || act == "tap_and_type" || act == "type" ||
-                    (act == "tap_id" && snap.elements[actionCmd.optInt("id", -1)]?.let { isSendButton(it) } == true))
+                (act == "send_whatsapp" ||
+                    (snap.activePackage in CHAT_PACKAGES &&
+                        (act == "tap_and_paste" || act == "tap_and_type" || act == "type" ||
+                            (act == "tap_id" && snap.elements[actionCmd.optInt("id", -1)]?.let { isSendButton(it) } == true))))
             ) {
                 ConfigStore.log("[GUARD] Blocked duplicate chat send -> finishing cleanly!")
                 service.showHud("Done! (Sent)", paused = false)
                 delay(1500)
-                return true
+                return Pair(true, finalSummary)
             }
 
             ConfigStore.log("[$step/$maxSteps] $engine (${uiMs}ms UI | ${aiMs}ms AI) -> $act: $reason")
@@ -352,6 +391,81 @@ object AgentEngine {
 
             lastActDesc = "$act($reason)"
             history.add(lastActDesc)
+
+            // Handle Super-Agent Native Tools (UI-to-Pipeline Handoff!)
+            when (act) {
+                "ocr_scan" -> {
+                    forceOcrNext = true
+                    lastFeedback = "Fresh offline OCR scan triggered."
+                    continue
+                }
+
+                "open_deep_link" -> {
+                    val target = actionCmd.optString("target").ifBlank { actionCmd.optString("url") }
+                    val res = AppPlaybooks.openDeepLink(service, target)
+                    ConfigStore.log("[DEEP_LINK] $target -> $res")
+                    lastFeedback = res
+                    uiSigs.clear()
+                    delay(1500)
+                    continue
+                }
+
+                "scroll_and_collect" -> {
+                    val maxSc = actionCmd.optInt("max_scrolls", 10)
+                    val sortAz = actionCmd.optBoolean("sort_az", true)
+                    val hint = actionCmd.optString("filter_hint", "list items")
+                    val saveKey = actionCmd.optString("save_as", "collected_list").ifBlank { "collected_list" }
+
+                    val collected = ListCollector.scrollAndCollect(
+                        service = service,
+                        maxScrolls = maxSc,
+                        sortAz = sortAz,
+                        filterHint = hint
+                    ) { st -> service.showHud("[$step] $st", paused = false) }
+
+                    if (collected.items.isNotEmpty()) {
+                        scratchpad[saveKey] = collected.formattedText
+                        lastFeedback = "Collected ${collected.items.size} clean items into @$saveKey! You can now send @$saveKey via send_whatsapp or copy_text or return done."
+                        finalSummary = "✅ ${collected.items.size}টি আইটেম সংগ্রহ করা হয়েছে:\n\n${collected.formattedText.take(1200)}"
+                        if (checklistIdx < checklist.size - 1) checklistIdx++
+                    } else {
+                        lastFeedback = "scroll_and_collect found 0 matching items on this screen. Make sure the actual list is open first."
+                    }
+                    uiSigs.clear()
+                    delay(600)
+                    continue
+                }
+
+                "send_whatsapp" -> {
+                    val contact = actionCmd.optString("contact").trim()
+                    val alt = actionCmd.optString("contact_alt").trim()
+                    val rawMsg = actionCmd.optString("message").trim()
+                    val expandedMsg = expandPlaceholders(rawMsg, scratchpad)
+
+                    val pipeRes = FastPipelines.sendWhatsAppDirect(service, contact, alt, expandedMsg)
+                    if (pipeRes.handled && pipeRes.success) {
+                        messageSentAlready = true
+                        finalSummary = "✅ WhatsApp-এ পাঠানো হয়েছে (${pipeRes.summary})!\n\n${expandedMsg.take(600)}"
+                        ConfigStore.log("[TOOL] send_whatsapp SUCCESS -> ${pipeRes.summary}")
+                        service.showHud("Sent!", paused = false)
+                        delay(1500)
+                        return Pair(true, finalSummary)
+                    } else {
+                        lastFeedback = "send_whatsapp notice: ${pipeRes.summary}. ${pipeRes.fallbackUiGoal}"
+                        uiSigs.clear()
+                        delay(900)
+                        continue
+                    }
+                }
+
+                "copy_text" -> {
+                    val expanded = expandPlaceholders(actionCmd.optString("text"), scratchpad)
+                    service.setClipboardSafe(expanded)
+                    lastFeedback = "Copied ${expanded.length} chars to clipboard."
+                    delay(350)
+                    continue
+                }
+            }
 
             val clickedSendBtn = act == "tap_id" &&
                 snap.activePackage in CHAT_PACKAGES &&
@@ -362,7 +476,7 @@ object AgentEngine {
                 ConfigStore.log("=== UI GOAL DONE in $step steps ===")
                 service.showHud("Done!", paused = false)
                 delay(1500)
-                return true
+                return Pair(true, finalSummary)
             }
 
             if (clickedSendBtn) {
@@ -375,7 +489,7 @@ object AgentEngine {
                         ConfigStore.log("=== MESSAGE SENT & VERIFIED (Auto-Stop in $step steps) ===")
                         service.showHud("Sent!", paused = false)
                         delay(1500)
-                        return true
+                        return Pair(true, finalSummary)
                     } else {
                         lastFeedback = "MESSAGE ALREADY SENT! Do NOT type, paste, or tap Send again. Return done now."
                     }
@@ -385,7 +499,7 @@ object AgentEngine {
             delay(adaptiveDelayMs(act))
         }
         ConfigStore.log("[STOP] Reached max $maxSteps steps.")
-        return false
+        return Pair(false, "")
     }
 
     private suspend fun executeUiAction(
@@ -401,7 +515,13 @@ object AgentEngine {
             }
             "tap_id" -> {
                 val el = snap.elements[cmd.optInt("id", -1)]
-                if (el != null) service.clickElementSmart(el)
+                if (el != null) {
+                    if (el.kind == "OCR") {
+                        service.tapHuman(el.rect)
+                    } else {
+                        service.clickElementSmart(el)
+                    }
+                }
                 false
             }
             "tap_mark" -> {
